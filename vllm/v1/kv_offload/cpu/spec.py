@@ -170,6 +170,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
+        self._worker_factory = None
+        if "copy_threads" in self.extra_config:
+            from vllm.v1.conf_compute_utils.kv_offload import cpu_offload_worker_factory
+
+            self._worker_factory = cpu_offload_worker_factory(self.extra_config)
         cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
         if not cpu_bytes_to_use:
             raise Exception(
@@ -326,7 +331,8 @@ class CPUOffloadingSpec(OffloadingSpec):
                 registrar=runtime,
             )
         try:
-            return CPUOffloadingWorker(
+            worker_factory = self._worker_factory or CPUOffloadingWorker
+            return worker_factory(
                 kv_caches=kv_caches,
                 blocks_per_chunk=self.blocks_per_chunk,
                 num_cpu_chunks=self.num_chunks,

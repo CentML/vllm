@@ -82,6 +82,17 @@ vllm serve <model> \
   }'
 ```
 
+On CUDA, set `"copy_threads": 8` in `kv_connector_extra_config` to use eight
+copy threads when vLLM detects NVIDIA Confidential Computing (CC). With CC
+off, the worker uses the standard transfer path. The default thread count is
+`0`. The threaded path requires CUDA 13 bindings
+and GPU KV storage backed by CUDA virtual memory. With a fixed-size cache
+(`--kv-cache-memory-bytes`), enable the existing `--enable-cumem-allocator`.
+The worker uses the cache layout chosen by vLLM. It divides each transfer by
+bytes across the configured threads, including transfers with unequal pages
+or a single large contiguous page. Each thread uses a separate physical CPU
+core when enough local cores are available to the engine.
+
 ## Multi-Tier Setup
 
 Set `spec_name` to `"TieringOffloadingSpec"` and supply a `secondary_tiers` list. Each entry is a dict with a required `type` key plus tier-specific fields (and an optional `module_path` for out-of-tree tiers). The list is ordered: tier 0 is consulted before tier 1, and so on. See [Secondary Tiers](#secondary-tiers) for tier-specific keys.
