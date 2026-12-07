@@ -170,11 +170,6 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
-        self._worker_factory = None
-        if "copy_threads" in self.extra_config:
-            from vllm.v1.conf_compute_utils.kv_offload import cpu_offload_worker_factory
-
-            self._worker_factory = cpu_offload_worker_factory(self.extra_config)
         cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
         if not cpu_bytes_to_use:
             raise Exception(
@@ -291,6 +286,12 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
+        if "copy_threads" in self.extra_config:
+            from vllm.v1.conf_compute_utils.kv_offload import cpu_offload_worker_factory
+
+            worker_factory = cpu_offload_worker_factory(self.extra_config)
+        else:
+            worker_factory = CPUOffloadingWorker
         mmap_region: SharedOffloadRegion | None = None
         prefault_shard: tuple[int, int] | None = None
         # num_chunks == 0 would size the region to zero bytes, which cannot be
@@ -331,7 +332,6 @@ class CPUOffloadingSpec(OffloadingSpec):
                 registrar=runtime,
             )
         try:
-            worker_factory = self._worker_factory or CPUOffloadingWorker
             return worker_factory(
                 kv_caches=kv_caches,
                 blocks_per_chunk=self.blocks_per_chunk,

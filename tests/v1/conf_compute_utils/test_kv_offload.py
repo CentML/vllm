@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.test_conf_compute_streams import d2h_stream as d2h_stream
 from vllm.platforms import current_platform
+from vllm.v1.conf_compute_utils import kv_offload
 from vllm.v1.conf_compute_utils.kv_offload import (
     CCOffloadingWorker,
     cpu_offload_worker_factory,
@@ -19,11 +21,67 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
+@pytest.mark.parametrize(
+    ("count", "cuda", "cc"), [(0, True, True), (4, True, False), (4, False, False)]
+)
+def test_stock_offload_skips_driver_and_tdisp_checks(
+    count, cuda, cc, monkeypatch, caplog
+):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_platform, "is_confidential_compute", lambda: cc)
+    monkeypatch.setattr(kv_offload, "_copy_threads_unavailable_reason", pytest.fail)
+    assert cpu_offload_worker_factory({"copy_threads": count}) is CPUOffloadingWorker
+    assert not caplog.records
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires the CUDA platform")
+@pytest.mark.parametrize(
+    ("driver", "tdisp", "warning"),
+    [
+        ("620.85.01", None, "below the required 620.85.02"),
+        ("620.85.02", "Disabled", None),
+        ("620.100.0", "Disabled", None),
+        ("621.0", "Enabled", "TDISP must be disabled"),
+        ("621.0", "FW-only", "TDISP must be disabled"),
+        ("621.0", "Unknown", "TDISP must be disabled"),
+        ("621.0", None, "could not verify that TDISP is disabled"),
+        ("unknown", None, "could not verify the required NVIDIA driver"),
+        (None, None, "could not verify the required NVIDIA driver"),
+    ],
+)
+def test_cc_copy_thread_requirements(driver, tdisp, warning, monkeypatch, caplog):
+    from vllm.platforms.cuda import pynvml
+
+    monkeypatch.setattr(current_platform, "is_confidential_compute", lambda: True)
+
+    def query_driver():
+        if driver is None:
+            raise pynvml.NVMLError(pynvml.NVML_ERROR_NO_PERMISSION)
+        return driver
+
+    monkeypatch.setattr(pynvml, "nvmlSystemGetDriverVersion", query_driver)
+
+    def query_tdisp(*args, **kwargs):
+        if tdisp is None:
+            raise FileNotFoundError("nvidia-smi")
+        return f"TDISP Mode: {tdisp}\n"
+
+    monkeypatch.setattr(kv_offload.subprocess, "check_output", query_tdisp)
+    factory = cpu_offload_worker_factory({"copy_threads": 4})
+    if warning:
+        assert factory is CPUOffloadingWorker
+        assert warning in caplog.text
+    else:
+        assert factory.func is CCOffloadingWorker
+        assert not caplog.records
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA contexts")
-@pytest.mark.parametrize("page_sizes", [(), (8193,), (257, 8193)])
+@pytest.mark.parametrize("page_sizes", [(), (8193,), (257, 8193), (1024,) * 8])
 def test_copy_threads_balance_bytes_across_page_shapes(page_sizes, monkeypatch):
     from vllm.device_allocator.cumem import CuMemAllocator
     from vllm.v1.conf_compute_utils.copy_threads import CopyThreads
@@ -85,15 +143,18 @@ def test_copy_threads_balance_bytes_across_page_shapes(page_sizes, monkeypatch):
 @pytest.mark.parametrize("cc_enabled", [False, True], ids=["cc_off", "cc_on"])
 @torch.inference_mode()
 def test_load_waits_for_pending_compute_stream_writes(
-    default_vllm_config, monkeypatch, copy_threads, cc_enabled
+    default_vllm_config, monkeypatch, request, copy_threads, cc_enabled
 ) -> None:
     """A host replay must land after an outstanding write on the model stream."""
+    if cc_enabled:
+        request.getfixturevalue("d2h_stream")  # Install the production CC patches.
     monkeypatch.setattr(
         type(current_platform),
         "is_confidential_compute",
         classmethod(lambda cls: cc_enabled),
     )
     use_threads = bool(copy_threads and cc_enabled)
+    monkeypatch.setattr(kv_offload, "_copy_threads_unavailable_reason", lambda: None)
     alloc = contextlib.nullcontext()
     if use_threads:
         from vllm.device_allocator.cumem import CuMemAllocator

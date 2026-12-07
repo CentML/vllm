@@ -88,6 +88,7 @@ steps:
     - vllm/transformers_utils/
     - vllm/utils/
     - vllm/v1/
+    - tests/v1/conf_compute_utils
     - tests/v1/core
     - tests/v1/executor
     - tests/v1/kv_offload
@@ -145,6 +146,7 @@ steps:
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - bash /vllm-workspace/.buildkite/scripts/install-kv-offload.sh
+    - pytest -v -s tests/v1/conf_compute_utils
     - pytest -v -s tests/v1/kv_offload
     - pytest -v -s tests/v1/simple_kv_offload
   mirror:

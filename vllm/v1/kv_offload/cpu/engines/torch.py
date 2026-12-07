@@ -38,8 +38,8 @@ class TorchCopyStream(CopyStream):
     def __init__(self, engine: "TorchCopyEngine"):
         self._engine = engine
         self._stream = engine.config.device_module.Stream()
-        self._start = torch.Event(enable_timing=True)
-        self._end = torch.Event(enable_timing=True)
+        self._start = engine.config.device_module.Event(enable_timing=True)
+        self._end = engine.config.device_module.Event(enable_timing=True)
 
     def wait_for_compute(self) -> None:
         self._stream.wait_stream(torch.accelerator.current_stream())

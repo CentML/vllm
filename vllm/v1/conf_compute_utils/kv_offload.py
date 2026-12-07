@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU KV offload worker for CUDA Confidential Computing."""
 
+import subprocess
 from collections.abc import Callable, Mapping
 from functools import partial
 
 import numpy as np
 import torch
+from packaging.version import InvalidVersion, Version
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -24,6 +26,34 @@ from vllm.v1.kv_offload.cpu.worker import (
 
 logger = init_logger(__name__)
 
+_MIN_DRIVER = "620.85.02"
+
+
+def _copy_threads_unavailable_reason() -> str | None:
+    from vllm.platforms.cuda import pynvml, with_nvml_context
+
+    try:
+        driver = with_nvml_context(pynvml.nvmlSystemGetDriverVersion)()
+        if Version(driver) < Version(_MIN_DRIVER):
+            return f"NVIDIA driver {driver} is below the required {_MIN_DRIVER}"
+    except (pynvml.NVMLError, InvalidVersion) as exc:
+        return f"could not verify the required NVIDIA driver {_MIN_DRIVER}: {exc}"
+
+    # The vendored NVML bindings do not expose the R620 TDISP state query.
+    try:
+        status = subprocess.check_output(
+            ["nvidia-smi", "conf-compute", "--get-tdisp-mode"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"could not verify that TDISP is disabled: {exc}"
+    label, _, mode = status.partition(":")
+    if label.strip() != "TDISP Mode" or mode.strip() != "Disabled":
+        return f"TDISP must be disabled (nvidia-smi reported {status!r})"
+    return None
+
 
 def cpu_offload_worker_factory(
     extra_config: Mapping[str, object],
@@ -31,17 +61,17 @@ def cpu_offload_worker_factory(
     count = extra_config.get("copy_threads", 0)
     if type(count) is not int or count < 0:
         raise ValueError("copy_threads must be a nonnegative integer")
-    if count == 0:
+    if not (
+        count
+        and current_platform.is_cuda()
+        and current_platform.is_confidential_compute()
+    ):
         return CPUOffloadingWorker
-    if not current_platform.is_cuda():
-        raise ValueError("KV copy threads require CUDA")
-    return partial(_create_worker, count)
-
-
-def _create_worker(count: int, **kwargs) -> CPUOffloadingWorker:
-    if current_platform.is_confidential_compute():
-        return CCOffloadingWorker(count, **kwargs)
-    return CPUOffloadingWorker(**kwargs)
+    reason = _copy_threads_unavailable_reason()
+    if reason is not None:
+        logger.warning_once("Using standard KV offload because %s.", reason)
+        return CPUOffloadingWorker
+    return partial(CCOffloadingWorker, count)
 
 
 class CCOffloadingWorker(CPUOffloadingWorker):
