@@ -1,0 +1,4 @@
+{
+  "include_dirs": ["vendor/include"],
+  "exclude": ["vendor/**/*.cu", "vendor/*/*.cu"]
+}

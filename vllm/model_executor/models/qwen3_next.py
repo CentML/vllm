@@ -90,7 +90,6 @@ from .utils import (
     spec_decode_needs_target_embed,
 )
 
-
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     config = vllm_config.model_config.hf_text_config
     parallel_config = vllm_config.parallel_config
@@ -100,7 +99,6 @@ def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
         and not getattr(config, "mlp_only_layers", [])
         and getattr(config, "decoder_sparse_step", 1) == 1
     )
-
 
 def _should_replicate_misaligned_shared_expert(
     intermediate_size: int,
@@ -132,7 +130,6 @@ def _should_replicate_misaligned_shared_expert(
         f"the OCP MX group size {group_size}. Choose a compatible "
         "tensor-parallel size or enable expert parallelism."
     )
-
 
 class Qwen3NextSparseMoeBlock(nn.Module):
     def __init__(
@@ -299,8 +296,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
         return final_hidden_states.view(orig_shape)
 
-
 class Qwen3NextAttention(nn.Module):
+    _q36 = None
+
     def __init__(
         self,
         config: Qwen3NextConfig,
@@ -412,6 +410,10 @@ class Qwen3NextAttention(nn.Module):
         # kernel post-construction (see Qwen3_5DecoderLayer).
         self.use_fused_output_gate = False
 
+        from vllm.q36.attention_kv.model_hooks import AttnHooks
+
+        self._q36 = AttnHooks.create(self, prefix)
+
     def _project_qkv_gate(
         self,
         qkv: torch.Tensor,
@@ -478,10 +480,20 @@ class Qwen3NextAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
+        q36_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+
+        if self._q36 is not None:
+            return self._q36.forward(self, positions, hidden_states, q36_rows)
+
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         attn_output = self.attn(q, k, v)
+
+        if q36_rows is not None:
+            attn_output = attn_output.index_select(0, q36_rows)
+            gate = gate.index_select(0, q36_rows) if gate is not None else None
+
         if gate is not None:
             if not self.use_fused_output_gate:
                 attn_output = attn_output * torch.sigmoid(gate)
@@ -499,7 +511,6 @@ class Qwen3NextAttention(nn.Module):
                 attn_output = fused_sigmoid_gate_mul(attn_output, gate)
         output, _ = self.o_proj(attn_output)
         return output
-
 
 class Qwen3NextDecoderLayer(nn.Module):
     def __init__(
@@ -660,7 +671,6 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         return hidden_states, residual
 
-
 @support_torch_compile
 class Qwen3NextModel(nn.Module, EagleModelMixin):
     hf_to_vllm_mapper = WeightsMapper(
@@ -800,7 +810,6 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
-
 class QwenNextMixtureOfExperts(MixtureOfExperts):
     model: Qwen3NextModel
     num_local_physical_experts: int
@@ -844,7 +853,6 @@ class QwenNextMixtureOfExperts(MixtureOfExperts):
         self.num_local_physical_experts = example_moe.n_local_physical_experts
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
-
 
 class Qwen3NextForCausalLM(
     nn.Module,

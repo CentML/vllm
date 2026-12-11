@@ -19,7 +19,6 @@ if TYPE_CHECKING:
         AdmittedDraftCounts,
     )
 
-
 class InputBuffers:
     def __init__(self, max_num_reqs: int, max_num_tokens: int, device: torch.device):
         self.max_num_reqs = max_num_reqs
@@ -37,7 +36,6 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
-
 
 @dataclass(slots=True)
 class InputBatch:
@@ -244,7 +242,6 @@ class InputBatch:
             max_query_len=max_query_len,
         )
 
-
 def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
@@ -296,7 +293,6 @@ def set_dummy_context(
         )
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
 
-
 @triton.jit
 def _prepare_prefill_inputs_kernel(
     input_ids_ptr,
@@ -346,7 +342,6 @@ def _prepare_prefill_inputs_kernel(
         mask=in_lookahead,
     )
 
-
 def prepare_prefill_inputs(
     input_ids: torch.Tensor,
     next_prefill_tokens: torch.Tensor,
@@ -372,7 +367,6 @@ def prepare_prefill_inputs(
         BLOCK_SIZE=1024,
         LOOKAHEAD_BLOCK=triton.next_power_of_2(num_lookahead),
     )
-
 
 @triton.jit
 def _prepare_pos_seq_lens_kernel(
@@ -410,7 +404,6 @@ def _prepare_pos_seq_lens_kernel(
         pos = num_computed_tokens + block
         tl.store(pos_ptr + start + block, pos, mask=mask)
 
-
 def prepare_pos_seq_lens(
     idx_mapping: torch.Tensor,
     query_start_loc: torch.Tensor,
@@ -430,7 +423,6 @@ def prepare_pos_seq_lens(
         seq_lens.shape[0],
         BLOCK_SIZE=1024,
     )
-
 
 @triton.jit
 def _combine_sampled_and_draft_tokens_kernel(
@@ -492,7 +484,6 @@ def _combine_sampled_and_draft_tokens_kernel(
             mask=mask,
         )
 
-
 def combine_sampled_and_draft_tokens(
     input_ids: torch.Tensor,
     idx_mapping: torch.Tensor,
@@ -533,7 +524,6 @@ def combine_sampled_and_draft_tokens(
     )
     return logits_indices
 
-
 @triton.jit
 def _get_num_sampled_and_rejected_kernel(
     num_sampled_ptr,
@@ -562,7 +552,6 @@ def _get_num_sampled_and_rejected_kernel(
     num_rejected = tl.where(is_chunked_prefilling, 0, num_rejected)
     tl.store(num_rejected_ptr + batch_idx, num_rejected)
 
-
 def get_num_sampled_and_rejected(
     num_sampled: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -582,7 +571,6 @@ def get_num_sampled_and_rejected(
     )
     return num_sampled, num_rejected
 
-
 @triton.jit
 def _post_update_kernel(
     idx_mapping_ptr,
@@ -601,6 +589,9 @@ def _post_update_kernel(
     draft_tokens_ptr,
     draft_tokens_out_ptr,
     num_draft_tokens,
+
+    output_bin_mask_ptr=None,
+    output_bin_mask_stride=0,
 ):
     req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -640,6 +631,14 @@ def _post_update_kernel(
             count = tl.load(token_ptr)
             tl.store(token_ptr, count + 1)
 
+        if output_bin_mask_ptr is not None:
+            tl.atomic_or(
+                output_bin_mask_ptr
+                + req_state_idx * output_bin_mask_stride
+                + token_id // 32,
+                (1 << (token_id % 32)).to(tl.int32),
+            )
+
     if query_start_loc_ptr is None:
         query_len = 0
     else:
@@ -652,7 +651,6 @@ def _post_update_kernel(
     if computed_delta != 0:
         num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
         tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + computed_delta)
-
 
 def post_update(
     # [num_reqs] batch_idx -> req_state_idx; negative index means skip.
@@ -679,6 +677,8 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+
+    output_bin_mask: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     if draft_tokens is not None:
@@ -686,6 +686,17 @@ def post_update(
         assert draft_tokens_out is not None
         assert draft_tokens.shape[1] == draft_tokens_out.shape[1]
         assert draft_tokens.is_contiguous() and draft_tokens_out.is_contiguous()
+
+    from vllm.q36.flags_decode_step import POST_UPDATE_VEC
+
+    if POST_UPDATE_VEC:
+        from vllm.q36.decode_step.post_update import post_update_vec
+
+        if post_update_vec(idx_mapping, num_computed_tokens, last_sampled_tokens, output_bin_counts,
+                           sampled_tokens, num_sampled, num_rejected, query_start_loc, all_token_ids, total_len,
+                           draft_tokens, draft_tokens_out, output_bin_mask):
+            return
+
     _post_update_kernel[(num_reqs,)](
         idx_mapping,
         num_computed_tokens,
@@ -703,9 +714,11 @@ def post_update(
         draft_tokens,
         draft_tokens_out,
         draft_tokens.shape[1] if draft_tokens is not None else 0,
+
+        output_bin_mask,
+        output_bin_mask.stride(0) if output_bin_mask is not None else 0,
         num_warps=1,
     )
-
 
 @triton.jit
 def _post_update_num_computed_tokens_kernel(
@@ -722,7 +735,6 @@ def _post_update_num_computed_tokens_kernel(
     num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
     tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + query_len)
 
-
 def post_update_num_computed_tokens(
     # [num_reqs]
     idx_mapping: torch.Tensor,
@@ -737,7 +749,6 @@ def post_update_num_computed_tokens(
         num_computed_tokens,
         query_start_loc,
     )
-
 
 @triton.jit
 def _expand_idx_mapping_kernel(
@@ -757,7 +768,6 @@ def _expand_idx_mapping_kernel(
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
     tl.store(expanded_idx_mapping_ptr + start_idx + block, req_state_idx, mask=mask)
     tl.store(expanded_local_pos_ptr + start_idx + block, block, mask=mask)
-
 
 def expand_idx_mapping(
     idx_mapping: torch.Tensor,

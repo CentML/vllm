@@ -30,11 +30,21 @@ _WRITE_BLOCK_SIZE = 1024
 _BUFFER_TYPES = (np.ndarray, array.array)
 _Chunk: TypeAlias = "np.ndarray | array.array[Any]"
 
+class TokenTail:
+
+    __slots__ = ("full", "start")
+
+    def __init__(self, full: Sequence[int], start: int) -> None:
+        assert 0 <= start <= len(full)
+        self.full = full
+        self.start = start
+
+    def __len__(self) -> int:
+        return len(self.full)
 
 def set_default_max_concurrency(n: int) -> None:
     global _DEFAULT_MAX_CONCURRENCY
     _DEFAULT_MAX_CONCURRENCY = max(2, n)
-
 
 class UvaBuffer:
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
@@ -46,7 +56,6 @@ class UvaBuffer:
 
     def uva(self, n: int | None = None) -> torch.Tensor:
         return self._uva[:n] if n is not None else self._uva
-
 
 class NonUvaBuffer:
     """Explicit-copy fallback for platforms without UVA."""
@@ -84,7 +93,6 @@ class NonUvaBuffer:
         if n is None:
             return self._uva.copy_(self.cpu, non_blocking=True)
         return self._uva[:n].copy_(self.cpu[:n], non_blocking=True)
-
 
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
@@ -142,7 +150,6 @@ class UvaBufferPool:
         # CPU-to-GPU copy
         return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
 
-
 class UvaBackedTensor:
     def __init__(
         self,
@@ -164,7 +171,6 @@ class UvaBackedTensor:
         # CPU-to-CPU copy
         self.gpu = self.pool.copy_to_uva(self.np[:n] if n is not None else self.np)
         return self.gpu
-
 
 class StagedWriteTensor:
     def __init__(
@@ -226,6 +232,9 @@ class StagedWriteTensor:
         """
         assert index >= 0
         assert start >= 0
+        if isinstance(x, TokenTail):
+            self.stage_write(index, start + x.start, x.full[x.start :])
+            return
         n = len(x)
         if not n:
             return
@@ -297,7 +306,6 @@ class StagedWriteTensor:
             return self._staged_write_chunks
         return [*self._staged_write_chunks, self._staged_write_contents]
 
-
 class FusedStagedWriter:
     """Applies the staged writes of several `StagedWriteTensor`s at once."""
 
@@ -365,11 +373,9 @@ class FusedStagedWriter:
         for t in tensors:
             t.clear_staged_writes()
 
-
 def _num_write_chunks(max_len: int) -> int:
     # One program per _WRITE_BLOCK_SIZE-element chunk.
     return max(triton.cdiv(max_len, _WRITE_BLOCK_SIZE), 1)
-
 
 @triton.jit
 def _apply_write_kernel(
@@ -406,7 +412,6 @@ def _apply_write_kernel(
     mask = block < content_len
     content = tl.load(write_contents_ptr + cu_start + block, mask=mask)
     tl.store(row_ptr + block, content, mask=mask)
-
 
 @triton.jit
 def _load_ptr(ptr_to_ptr, elem_dtype):

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -28,7 +29,6 @@ VLLM_GIT_DESCRIBE_COMMAND = [
     "v[0-9]*",
 ]
 
-
 def prepare_build_environment() -> str | None:
     """Set the device-independent vLLM source version for Rust artifacts."""
     version = os.getenv(VLLM_RS_BUILD_VERSION) or None
@@ -42,10 +42,17 @@ def prepare_build_environment() -> str | None:
             return None
 
     os.environ[VLLM_RS_BUILD_VERSION] = version
+    if platform.machine().lower() in ("aarch64", "arm64"):
+        rustflags = os.environ.get("RUSTFLAGS", "")
+        if "+sha2" not in rustflags:
+            os.environ["RUSTFLAGS"] = (
+                f"{rustflags} -C target-feature=+sha2".strip()
+            )
     return version
 
-
 def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
+
+    debug = None if "--debug" in sys.argv else bool(os.getenv("VLLM_RUST_DEBUG"))
     return [
         RustExtension(
             target="vllm.vllm-rs",
@@ -53,6 +60,7 @@ def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
             args=["--bin", "vllm-rs"],
             features=["native-tls-vendored"],
             binding=Binding.Exec,
+            debug=debug,
             optional=optional,
         ),
         # Example PyO3 module (the removed tool-parser bridge):
@@ -66,7 +74,6 @@ def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
         # ),
     ]
 
-
 def rust_py_extension_module_names() -> list[str]:
     module_names = []
     for extension in rust_extensions():
@@ -79,7 +86,6 @@ def rust_py_extension_module_names() -> list[str]:
 
     return module_names
 
-
 def build_binary(build_rust_args: list[str]) -> None:
     os.chdir(ROOT_DIR)
     (ROOT_DIR / "vllm").mkdir(exist_ok=True)
@@ -90,11 +96,9 @@ def build_binary(build_rust_args: list[str]) -> None:
         script_args=["build_rust", "--quiet", "--inplace", *build_rust_args],
     )
 
-
 def main() -> None:
     prepare_build_environment()
     build_binary(sys.argv[1:])
-
 
 if __name__ == "__main__":
     main()

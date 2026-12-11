@@ -346,6 +346,7 @@ pub struct EngineCoreClient {
     /// KV event relays, each started on the ZMQ runtime by its rank's first
     /// subscriber.
     kv_event_relays: KvEventRelays,
+    _early_shm_pool: crate::early_shm::EarlyShmConsumerPool,
 }
 
 impl EngineCoreClient {
@@ -449,6 +450,9 @@ impl EngineCoreClient {
             config.engine_stats_enabled,
             &engines,
         ));
+        let (early_wake, early_shm_pool) =
+            crate::early_shm::EarlyShmConsumerPool::attach(&engines, inner.clone());
+        inner.set_early_wake(early_wake);
         let input_watch_task =
             AbortOnDropHandle::new(runtime.spawn(transport::run_input_watch_loop(
                 connected.input_recv,
@@ -534,6 +538,7 @@ impl EngineCoreClient {
             coordinator_output_task,
             coordinator_task,
             kv_event_relays,
+            _early_shm_pool: early_shm_pool,
         })
     }
 
@@ -801,6 +806,14 @@ impl EngineCoreClient {
             && let Some(hasher) = &self.prompt_block_hasher
         {
             req.block_hashes = hasher.hash_request(&req);
+            crate::ttft_trace::mark(
+                &req.request_id,
+                "t2b_hash",
+                req.prompt_token_ids
+                    .as_ref()
+                    .and_then(|a| a.shape.first().copied())
+                    .unwrap_or(0),
+            );
         }
         trace!(
             request_id = %req.request_id,
@@ -816,12 +829,19 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        let allow_early_verify = req
+            .sampling_params
+            .as_ref()
+            .map(|p| p.logprobs.is_none() && p.prompt_logprobs.is_none())
+            .unwrap_or(false)
+            && req.pooling_params.is_none();
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
             observer,
+            allow_early_verify,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

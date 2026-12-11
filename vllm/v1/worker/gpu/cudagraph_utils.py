@@ -66,11 +66,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+from vllm.q36.flags_launch_graph import WHOLE_STEP_GRAPH as _Q36_WHOLE_STEP_FLAG  # noqa: E402
+
+_Q36_WHOLE_STEP = bool(_Q36_WHOLE_STEP_FLAG)
 
 class AttentionState(NamedTuple):
     attn_metadata: dict[str, Any] | None
     slot_mappings: dict[str, torch.Tensor]
-
 
 @dataclass(frozen=True)
 class BatchExecutionDescriptor:
@@ -89,7 +91,6 @@ class BatchExecutionDescriptor:
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
 
-
 def make_cudagraph_stats(
     batch_desc: BatchExecutionDescriptor, num_tokens: int
 ) -> CUDAGraphStat:
@@ -100,9 +101,7 @@ def make_cudagraph_stats(
         runtime_mode=str(batch_desc.cg_mode),
     )
 
-
 CreateForwardFn = Callable[[BatchExecutionDescriptor], Callable[[CUDAGraphMode], None]]
-
 
 def _is_compatible(
     desc: BatchExecutionDescriptor,
@@ -133,7 +132,6 @@ def _is_compatible(
         and desc.num_ubatches == num_ubatches
     )
 
-
 def has_compiled_submodule(model: nn.Module) -> bool:
     """Whether any submodule is an active @support_torch_compile module."""
     return any(
@@ -141,7 +139,6 @@ def has_compiled_submodule(model: nn.Module) -> bool:
         and not getattr(m, "do_not_compile", True)
         for m in model.modules()
     )
-
 
 class CudaGraphManager:
     """Captures and dispatches the CUDA graphs of one runner.
@@ -512,7 +509,16 @@ class CudaGraphManager:
                         # Capture with fresh attention state.
                         forward_fn = create_forward_fn(desc)
                         if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+
+                            dual = self._q36_dual_variants()
+                            if dual is not None:
+                                dual.set_variant(True)
                             forward_fn(CUDAGraphMode.PIECEWISE)
+                            if dual is not None:
+                                dual.set_variant(False)
+                                create_forward_fn(desc)(CUDAGraphMode.PIECEWISE)
+                                dual.set_variant(True)
+
                             continue
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
@@ -543,7 +549,21 @@ class CudaGraphManager:
                         self.graphs[desc] = graph
                         compilation_counter.num_cudagraph_captured += 1
 
+                        if _Q36_WHOLE_STEP:
+                            from vllm.q36.launch_graph import whole_step
+
+                            whole_step.record_forward_fn(self, desc, forward_fn)
+
         self._graphs_captured = True
+
+    def _q36_dual_variants(self) -> Any:
+
+        runner = self.breakable_cg_runner
+        if runner is None or runner.key_fn is None:
+            return None
+        from vllm.q36.mixed_graphs import gdn as _q36_mgg
+
+        return _q36_mgg if runner.key_fn is _q36_mgg.key_fn else None
 
     def captured_token_counts(self) -> list[int]:
         """Sorted token counts with a captured graph, ignoring LoRA variants."""
@@ -603,6 +623,13 @@ class CudaGraphManager:
             f"Expected FULL mode, got {desc.cg_mode}"
         )
         assert desc in self.graphs, f"No cudagraph for {desc}"
+
+        if _Q36_WHOLE_STEP:
+            from vllm.q36.launch_graph import whole_step
+
+            if whole_step.inline(self, desc):
+                return
+
         # Sync offloader before replay - needed when transitioning from
         # eager/piecewise to full cudagraph (e.g., prefill → decode).
         # The previous eager iteration's start_prefetch may have queued
@@ -629,7 +656,6 @@ class CudaGraphManager:
             return model(**model_inputs)
         assert self.breakable_cg_runner is not None
         return self.breakable_cg_runner(**model_inputs)
-
 
 class ModelCudaGraphManager(CudaGraphManager):
     """CudaGraphManager with model-specific capture and hidden state management."""
@@ -681,7 +707,12 @@ class ModelCudaGraphManager(CudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         if self.use_breakable_cg:
-            self.init_breakable_cg_runner(model)
+
+            from vllm.q36.mixed_graphs import gdn as _q36_mgg
+
+            self.init_breakable_cg_runner(
+                model, key_fn=_q36_mgg.key_fn if _q36_mgg.dual() else None
+            )
 
         if self.cudagraph_mode.has_piecewise_cudagraphs() and not (
             self.use_breakable_cg or has_compiled_submodule(model)
@@ -896,7 +927,6 @@ class ModelCudaGraphManager(CudaGraphManager):
             return hidden_states
         return hidden_states, [x[: desc.num_tokens] for x in self.aux_hidden_states]
 
-
 def set_dcp_capture_context(
     input_batch: InputBatch,
     model_state: ModelState,
@@ -917,7 +947,6 @@ def set_dcp_capture_context(
         model_state.max_model_len,
         input_block_tables=input_block_tables,
     )
-
 
 def prepare_inputs_to_capture(
     num_reqs: int,
@@ -1008,7 +1037,6 @@ def prepare_inputs_to_capture(
     )
     return AttentionState(attn_metadata, slot_mappings_by_layer)
 
-
 # ---------------------------------------------------------------------------
 # CUDA graph memory profiling
 # ---------------------------------------------------------------------------
@@ -1018,7 +1046,6 @@ def prepare_inputs_to_capture(
 _FULL_GRAPH_PROFILING_SAMPLES = 2
 # Floor for the extrapolated per-graph cost (driver overhead per graph).
 _MIN_PER_GRAPH_BYTES = 1 << 20
-
 
 @torch.inference_mode()
 def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
@@ -1129,7 +1156,6 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     finally:
         platform_cls._global_graph_pool = saved_global_pool
 
-
 def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:
     """Extrapolate the total FULL capture cost from samples of the largest
     graphs. The first capture allocates the pool baseline; later graphs mostly
@@ -1139,7 +1165,6 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
     first_capture = mem_samples[0]
     per_graph = max(mem_samples[1], _MIN_PER_GRAPH_BYTES) if len(mem_samples) > 1 else 0
     return first_capture + (total_graphs - 1) * per_graph
-
 
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
@@ -1161,7 +1186,6 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
 
     runner.initialize_kv_cache(minimal_config, is_profiling=True)
     runner.cache_config.num_gpu_blocks = minimal_config.num_blocks
-
 
 def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model

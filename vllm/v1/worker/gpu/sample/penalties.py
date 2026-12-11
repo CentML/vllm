@@ -19,6 +19,9 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+from vllm.q36 import flags_mixed_graphs as _q36_fg
+
+_Q36_PENALTY_LEAN = bool(_q36_fg.MIXED_HOST_PENALTY)
 
 class PenaltiesState(LogitsProcessor):
     def __init__(self, vllm_config: "VllmConfig", req_states: LogitsProcRequestState):
@@ -60,6 +63,10 @@ class PenaltiesState(LogitsProcessor):
         return do_penalty
 
     def apply_staged_writes(self) -> None:
+
+        if self._new_penalties_reqs and _Q36_PENALTY_LEAN:
+            self._q36_lean_bincount()
+
         if self._new_penalties_reqs:
             idx_mapping = async_tensor_h2d(
                 self._new_penalties_reqs, dtype=torch.int64, device=self.device
@@ -82,6 +89,42 @@ class PenaltiesState(LogitsProcessor):
         self.frequency_penalty.copy_to_uva()
         self.presence_penalty.copy_to_uva()
 
+    def _q36_lean_bincount(self) -> None:
+
+        reqs = np.asarray(self._new_penalties_reqs, dtype=np.int64)
+        self._new_penalties_reqs.clear()
+        prompt_lens = self.req_states.prompt_len.np[reqs]
+        prefill_lens = self.req_states.prefill_len.np[reqs]
+        do_prompt = self.repetition_penalty.np[reqs] != 1.0
+        do_output = prefill_lens > prompt_lens
+        idx_all = async_tensor_h2d(reqs, dtype=torch.int64, device=self.device)
+        self.output_bin_counts.index_fill_(0, idx_all, 0)
+        sel = do_prompt | do_output
+        if not sel.any():
+            return
+        sub = reqs[sel]
+        sub_prompt = do_prompt[sel].astype(np.int32)
+        if do_prompt.any():
+            rep_idx = async_tensor_h2d(reqs[do_prompt], dtype=torch.int64, device=self.device)
+            self.prompt_bin_mask.index_fill_(0, rep_idx, 0)
+        idx_sub = async_tensor_h2d(sub, dtype=torch.int64, device=self.device)
+        flags_sub = async_tensor_h2d(sub_prompt, dtype=torch.int32, device=self.device)
+        BLOCK_SIZE = 1024
+        num_blocks = triton.cdiv(int(prefill_lens[sel].max()), BLOCK_SIZE)
+        _q36_bincount_lean_kernel[(len(sub), num_blocks)](
+            idx_sub,
+            flags_sub,
+            self.req_states.all_token_ids.gpu,
+            self.req_states.all_token_ids.gpu.stride(0),
+            self.req_states.prompt_len.gpu,
+            self.req_states.prefill_len.gpu,
+            self.prompt_bin_mask,
+            self.prompt_bin_mask.stride(0),
+            self.output_bin_counts,
+            self.output_bin_counts.stride(0),
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         if not np.any(self.use_penalty[ctx.idx_mapping_np]):
             # No request uses penalties. Skip the kernel launch.
@@ -99,7 +142,6 @@ class PenaltiesState(LogitsProcessor):
             self.output_bin_counts,
         )
         return logits
-
 
 @triton.heuristics({"BLOCK_SIZE": lambda args: 8192})
 @triton.jit
@@ -182,7 +224,6 @@ def _penalties_kernel(
     # Store back to logits.
     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
-
 def apply_penalties(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -211,7 +252,6 @@ def apply_penalties(
         output_bin_counts.stride(0),
         vocab_size,
     )
-
 
 @triton.jit
 def _bincount_kernel(
@@ -264,6 +304,58 @@ def _bincount_kernel(
             mask=mask,
         )
 
+@triton.jit
+def _q36_bincount_lean_kernel(
+    idx_ptr,
+    do_prompt_ptr,
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    prompt_len_ptr,
+    prefill_len_ptr,
+    prompt_bin_mask_ptr,
+    prompt_bin_mask_stride,
+    output_bin_counts_ptr,
+    output_bin_counts_stride,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    block_idx = tl.program_id(1)
+    req_state_idx = tl.load(idx_ptr + row)
+    do_prompt = tl.load(do_prompt_ptr + row)
+
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    if block_idx * BLOCK_SIZE >= prefill_len:
+        return
+
+    prompt_len = tl.load(prompt_len_ptr + req_state_idx)
+    block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    if do_prompt != 0 and block_idx * BLOCK_SIZE < prompt_len:
+        mask = block < prompt_len
+        prompt_tokens = tl.load(
+            all_token_ids_ptr + req_state_idx * all_token_ids_stride + block, mask=mask
+        )
+        idx = prompt_tokens // 32
+        bit_idx = prompt_tokens % 32
+        bit = tl.full((BLOCK_SIZE,), 1, tl.int32) << bit_idx
+        tl.atomic_or(
+            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + idx,
+            bit,
+            mask=mask,
+        )
+
+    if (block_idx + 1) * BLOCK_SIZE >= prompt_len:
+        mask = block < prefill_len
+        mask &= block >= prompt_len
+        output_tokens = tl.load(
+            all_token_ids_ptr + req_state_idx * all_token_ids_stride + block, mask=mask
+        )
+        tl.atomic_add(
+            output_bin_counts_ptr
+            + req_state_idx * output_bin_counts_stride
+            + output_tokens,
+            1,
+            mask=mask,
+        )
 
 def bincount(
     expanded_idx_mapping: torch.Tensor,
@@ -293,7 +385,6 @@ def bincount(
         output_bin_counts.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
     )
-
 
 def use_penalty(sampling_params: SamplingParams) -> bool:
     return (

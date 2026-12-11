@@ -149,14 +149,12 @@ else:
     LoadFormats = str
     UsageContext = Any
 
-
 logger = init_logger(__name__)
 
 # object is used to allow for special typing forms
 T = TypeVar("T")
 TypeHint: TypeAlias = type[Any] | object
 TypeHintT: TypeAlias = type[T] | object
-
 
 def parse_type(return_type: Callable[[str], T]) -> Callable[[str], T]:
     def _parse_type(val: str) -> T:
@@ -169,7 +167,6 @@ def parse_type(return_type: Callable[[str], T]) -> Callable[[str], T]:
 
     return _parse_type
 
-
 def optional_type(return_type: Callable[[str], T]) -> Callable[[str], T | None]:
     def _optional_type(val: str) -> T | None:
         if val == "" or val == "None":
@@ -178,22 +175,18 @@ def optional_type(return_type: Callable[[str], T]) -> Callable[[str], T | None]:
 
     return _optional_type
 
-
 def union_dict_and_str(val: str) -> str | dict[str, str] | None:
     if not re.match(r"(?s)^\s*{.*}\s*$", val):
         return str(val)
     return optional_type(json.loads)(val)
 
-
 def parse_reasoning_parser(val: str) -> str:
     """Map `none` (any case) to the unset default, as `vllm-rs serve` does."""
     return "" if val.lower() == "none" else val
 
-
 def is_type(type_hint: TypeHint, type: TypeHintT) -> TypeIs[TypeHintT]:
     """Check if the type hint is a specific type."""
     return type_hint is type or get_origin(type_hint) is type
-
 
 def is_dict_subclass(type_hint: TypeHint) -> bool:
     """Check if the type hint is a subclass of `dict`.
@@ -206,16 +199,13 @@ def is_dict_subclass(type_hint: TypeHint) -> bool:
         and issubclass(type_hint, dict)
     )
 
-
 def contains_type(type_hints: set[TypeHint], type: TypeHintT) -> bool:
     """Check if the type hints contain a specific type."""
     return any(is_type(type_hint, type) for type_hint in type_hints)
 
-
 def get_type(type_hints: set[TypeHint], type: TypeHintT) -> TypeHintT:
     """Get the specific type from the type hints."""
     return next((th for th in type_hints if is_type(th, type)), None)
-
 
 def literal_to_kwargs(type_hints: set[TypeHint]) -> dict[str, Any]:
     """Get the `type` and `choices` from a `Literal` type hint in `type_hints`.
@@ -232,7 +222,6 @@ def literal_to_kwargs(type_hints: set[TypeHint]) -> dict[str, Any]:
         )
     kwarg = "metavar" if contains_type(type_hints, str) else "choices"
     return {"type": option_type, kwarg: sorted(options)}
-
 
 def collection_to_kwargs(type_hints: set[TypeHint], type: TypeHint) -> dict[str, Any]:
     type_hint = get_type(type_hints, type)
@@ -261,11 +250,9 @@ def collection_to_kwargs(type_hints: set[TypeHint], type: TypeHint) -> dict[str,
         kwargs.update(literal_to_kwargs({elem_type}))
     return kwargs
 
-
 def is_not_builtin(type_hint: TypeHint) -> bool:
     """Check if the class is not a built-in type."""
     return type_hint.__module__ != "builtins"
-
 
 def get_type_hints(type_hint: TypeHint) -> set[TypeHint]:
     """Extract type hints from Annotated or Union type hints."""
@@ -284,10 +271,8 @@ def get_type_hints(type_hint: TypeHint) -> set[TypeHint]:
 
     return type_hints
 
-
 IS_ARGPARSE = any("--help" in arg for arg in sys.argv)  # vllm SUBCOMMAND --help
 NEEDS_HELP = IS_ARGPARSE or "mkdocs" in sys.modules  # mkdocs SUBCOMMAND
-
 
 def _maybe_add_docs_url(cls: Any) -> str:
     """Generate API docs URL for a vllm config class."""
@@ -298,7 +283,6 @@ def _maybe_add_docs_url(cls: Any) -> str:
         return ""
     version = f"v{VLLM_VERSION}" if "dev" not in VLLM_VERSION else "latest"
     return f"\n\nAPI docs: https://docs.vllm.ai/en/{version}/api/vllm/config/#vllm.config.{name}"
-
 
 def _expand_json_human_readable_numbers(val: str) -> str:
     """Expand human-readable number suffixes in a JSON string.
@@ -320,7 +304,6 @@ def _expand_json_human_readable_numbers(val: str) -> str:
             parts[i],
         )
     return "".join(parts)
-
 
 @functools.lru_cache(maxsize=30)
 def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
@@ -441,7 +424,6 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
                 kwargs[name]["choices"].append(None)
     return kwargs
 
-
 def get_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     """Return argparse kwargs for the given Config dataclass.
 
@@ -454,12 +436,10 @@ def get_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     """
     return copy.deepcopy(_compute_kwargs(cls))
 
-
 _IR_OP_PRIORITY_DEPRECATION_MESSAGE = (
     "ir_op_priority (--ir-op-priority) is deprecated because vLLM IR is being "
     "removed. It will be removed in v0.34.0."
 )
-
 
 @dataclass
 class EngineArgs:
@@ -2323,6 +2303,17 @@ class EngineArgs:
 
         current_platform.validate_environ(self.fail_on_environ_validation)
 
+        from vllm.q36.kv_capacity.host_tier import host_tier_transfer_config
+
+        q36_host_tier = host_tier_transfer_config(self.kv_transfer_config, self.kv_offloading_size)
+        if q36_host_tier is not None:
+            self.kv_transfer_config = q36_host_tier
+
+        from vllm.q36.kv_capacity.host_tier import host_tier_inflight_loads
+
+        self.max_num_inflight_kv_loads = host_tier_inflight_loads(self.max_num_inflight_kv_loads,
+                                                                  self.kv_transfer_config)
+
         # Check if the model is a speculator and override model/tokenizer/config
         # BEFORE creating ModelConfig, so the config is created with the target model
         # Skip speculator detection for cloud storage models (eg: S3, GCS) since
@@ -2365,6 +2356,8 @@ class EngineArgs:
             "enable_prefix_caching must be set by this point"
         )
 
+        from vllm.q36 import flags_mixed_step as _q36_fm
+
         cache_config = CacheConfig(
             block_size=self.block_size,  # type: ignore[arg-type]
             gpu_memory_utilization=self.gpu_memory_utilization,
@@ -2383,10 +2376,17 @@ class EngineArgs:
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             mamba_block_size=self.mamba_block_size,
-            prefix_match_unit=self.prefix_match_unit,
+
+            prefix_match_unit=(
+                self.prefix_match_unit
+                if self.prefix_match_unit is not None
+                else (_q36_fm.PREFIX_MATCH_UNIT.get() or None)
+            ),
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
+                or bool(_q36_fm.MAMBA_BRANCH_CKPT.get())
             ),
+
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,
@@ -3281,6 +3281,12 @@ class EngineArgs:
             if orig_max_num_seqs is None:
                 self.max_num_seqs *= 2
 
+        from vllm.q36.host_runtime.sched_policy import q36_sched_limits
+
+        q36_limits = q36_sched_limits(orig_max_num_seqs, orig_max_num_batched_tokens)
+        if q36_limits is not None:
+            self.max_num_seqs, self.max_num_batched_tokens = q36_limits
+
         if orig_max_num_batched_tokens is None:
             assert model_config.max_model_len is not None, (
                 "max_model_len must be set by this point"
@@ -3333,7 +3339,6 @@ class EngineArgs:
                 usage_context.value if usage_context else None,
             )
 
-
 @dataclass
 class AsyncEngineArgs(EngineArgs):
     """Arguments for asynchronous vLLM engine."""
@@ -3363,7 +3368,6 @@ class AsyncEngineArgs(EngineArgs):
         )
         current_platform.pre_register_and_update(parser)
         return parser
-
 
 def _raise_unsupported_error(feature_name: str):
     msg = (

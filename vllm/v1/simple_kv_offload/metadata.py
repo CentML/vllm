@@ -11,7 +11,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 INVALID_JOB_ID = -1
 
-
 @dataclass
 class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     """Metadata passed from scheduler to worker for CPU offload operations.
@@ -36,6 +35,10 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     # Whether any requests were preempted this step and need flush pending transfers.
     need_flush: bool = False
 
+    q36_load_pre_cpu: list[int] = field(default_factory=list)
+    q36_load_pre_gpu: list[int] = field(default_factory=list)
+    q36_load_post_cpu: list[int] = field(default_factory=list)
+    q36_load_post_gpu: list[int] = field(default_factory=list)
 
 @dataclass
 class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):

@@ -32,12 +32,10 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 MAX_CHUNK_BYTES = 2**30  # 1GB
 _FP32_BYTES = 4
 
-
 def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
     """Convert per-position unconditional rates to per-position conditional
     rates for the early-terminating rejection loop (c_i = p_i / p_{i-1})."""
     return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, [1.0, *rates[:-1]])]
-
 
 def get_max_chunk_logits(vocab_size: int) -> int:
     """Largest number of logits rows one verification chunk may hold."""
@@ -47,7 +45,6 @@ def get_max_chunk_logits(vocab_size: int) -> int:
         # is never used, but we must not divide by zero.
         return 1
     return max(1, MAX_CHUNK_BYTES // (vocab_size * _FP32_BYTES))
-
 
 def _iter_request_chunks(
     cu_num_logits: np.ndarray, max_chunk_logits: int
@@ -62,7 +59,6 @@ def _iter_request_chunks(
         end = min(num_reqs, max(start + 1, end))
         yield start, end
         start = end
-
 
 @triton.jit
 def _flatten_sampled_kernel(
@@ -82,7 +78,6 @@ def _flatten_sampled_kernel(
     for i in range(num_sampled):
         token_id = tl.load(sampled_ptr + req_idx * sampled_stride + i)
         tl.store(flat_sampled_ptr + start_idx + i, token_id)
-
 
 @triton.jit(do_not_specialize=["num_logits"])
 def _gather_draft_sampled_kernel(
@@ -121,7 +116,6 @@ def _gather_draft_sampled_kernel(
     tl.store(draft_sampled_ptr + block, token_id, mask=mask)
     tl.store(pos_ptr + block, pos, mask=mask)
 
-
 def gather_draft_sampled(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
@@ -153,8 +147,10 @@ def gather_draft_sampled(
     )
     return draft_sampled, pos
 
-
 class RejectionSampler:
+
+    q36 = None
+
     def __init__(
         self,
         sampler: Sampler,
@@ -441,6 +437,12 @@ class RejectionSampler:
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
     ) -> SamplerOutput:
+
+        if self.q36 is not None and not self.q36.in_stock:
+            q36_output = self.q36.verify(self, logits, input_batch)
+            if q36_output is not None:
+                return q36_output
+
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None

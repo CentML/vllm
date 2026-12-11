@@ -139,6 +139,9 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm_quant,
 )
 
+from vllm.q36.moe_gemm.install import any_enabled as _q36_mg_any_enabled  # noqa: E402
+
+_Q36_MG = _q36_mg_any_enabled()
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     """The input quant key of `linear` that the fused norms can produce.
@@ -162,7 +165,6 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
         return key
     return None
 
-
 def _fused_gdn_gated_rms_norm_quant(
     *,
     x: torch.Tensor,
@@ -184,7 +186,6 @@ def _fused_gdn_gated_rms_norm_quant(
         orig_shape=x.shape,
         quant_key=kFp8StaticTensorSym,
     )
-
 
 class Qwen3_5RMSNorm(nn.Module):
     """Gemma-style RMSNorm: flashinfer kernels, or the Triton
@@ -217,6 +218,22 @@ class Qwen3_5RMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+
+        if _Q36_MG and not isinstance(x, torch.Tensor):
+            if self.reduce_inputs:
+                from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+                if _q36_tp4_rt.comm_enabled():
+                    from vllm.q36.tp4 import norm as _q36_tp4_norm
+
+                    out = _q36_tp4_norm.norm_plain_tp4(self, x, residual)
+                    if out is not None:
+                        return out
+            from vllm.q36.moe_gemm import moe as _q36_moe
+
+            out = _q36_moe.norm_plain(self, x, residual)
+            if out is not None:
+                return out
         if not self.use_flashinfer:
             y = gemma_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
             return (y, residual) if residual is not None else y
@@ -248,6 +265,23 @@ class Qwen3_5RMSNorm(nn.Module):
         `write_y`; else None) and the residual (x when `residual` is None).
         """
         allreduce = self.reduce_inputs and residual is not None
+
+        if _Q36_MG and not allreduce:
+            from vllm.q36.moe_gemm import moe as _q36_moe
+
+            out = _q36_moe.norm_fused(self, x, residual, linear, write_y)
+            if out is not None:
+                return out
+        elif allreduce:
+            from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+            if _q36_tp4_rt.comm_enabled():
+                from vllm.q36.tp4 import norm as _q36_tp4_norm
+
+                out = _q36_tp4_norm.norm_fused_tp4(self, x, residual, linear, write_y)
+                if out is not None:
+                    return out
+
         key = None if linear is None else _norm_quant_key(linear)
         if key is None:
             if allreduce:
@@ -285,7 +319,6 @@ class Qwen3_5RMSNorm(nn.Module):
             quant_key=key,
         )
         return qa, y, x if residual is None else residual
-
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
@@ -427,27 +460,58 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         if self.use_attn_reduce_scatter_for_moe:
             return super().forward(hidden_states, residual, positions, **kwargs)
 
+        if _Q36_MG and not getattr(self, "_q36_mg_done", False):
+            from vllm.q36.moe_gemm.install import ensure_installed as _q36_ensure
+
+            _q36_ensure(self)
+
         # Each norm absorbs the preceding row-parallel linear's deferred
         # all-reduce (reduce_inputs) and quantizes for its consumer when it
         # can. layer_scale commutes with the deferred all-reduce.
         is_gdn = self.layer_type == "linear_attention"
         in_proj = self.linear_attn.in_proj_qkvz if is_gdn else self.self_attn.qkv_proj
         # GDN's in_proj_ba reads the unquantized normed activation.
-        in_proj_input, hidden_states, residual = self.input_layernorm.forward_fused(
-            hidden_states,
-            residual,
-            in_proj,
-            write_y=is_gdn,
-        )
+        q36_pre_normed = kwargs.get("q36_pre_normed")
+        if q36_pre_normed is not None:
+            in_proj_input, hidden_states = q36_pre_normed
+        else:
+            in_proj_input, hidden_states, residual = self.input_layernorm.forward_fused(
+                hidden_states,
+                residual,
+                in_proj,
+                write_y=is_gdn,
+            )
         if is_gdn:
             hidden_states = self.linear_attn.forward_cuda(
                 hidden_states, qkvz_input=in_proj_input
             )
         else:
-            hidden_states = self.self_attn(
-                hidden_states=hidden_states if in_proj_input is None else in_proj_input,
-                positions=positions,
-            )
+
+            q36_rows = kwargs.get("q36_rows")
+            q36_kwargs = {} if q36_rows is None else {"q36_rows": q36_rows}
+
+            q36_g3 = None
+            if q36_rows is not None:
+                from vllm.q36.mtp_tail2.hooks import gather3_hook as _q36_g3_hook
+
+                q36_g3 = _q36_g3_hook(self.self_attn)
+            if q36_g3 is not None:
+                hidden_states, residual = q36_g3.forward(
+                    self.self_attn,
+                    positions,
+                    hidden_states if in_proj_input is None else in_proj_input,
+                    q36_rows,
+                    q36_res=residual,
+                )
+            else:
+
+                hidden_states = self.self_attn(
+                    hidden_states=hidden_states if in_proj_input is None else in_proj_input,
+                    positions=positions,
+                    **q36_kwargs,
+                )
+                if q36_rows is not None:
+                    residual = residual.index_select(0, q36_rows)
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
@@ -458,6 +522,23 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 hidden_states = hidden_states * (
                     self.attn_layer_scale.to(hidden_states.dtype) + 1
                 )
+
+        q36_moe = getattr(self.mlp, "_q36_moe", None) if _Q36_MG else None
+        if q36_moe is not None and not self.layer_scale:
+            _q36_res_fresh = not is_gdn and kwargs.get("q36_rows") is not None and q36_g3 is None
+            if not _q36_res_fresh and q36_moe.can_router_norm(hidden_states, residual, self.post_attention_layernorm):
+                return q36_moe.forward_router_norm(hidden_states, residual, self.post_attention_layernorm), residual
+            mlp_input, hidden_states, residual = self.post_attention_layernorm.forward_fused(
+                hidden_states, residual, q36_moe.shared.gate_up_proj, write_y=True
+            )
+            out = q36_moe.forward(hidden_states, mlp_input)
+            if out is None:
+                out = self.mlp(hidden_states)
+            return out, residual
+        if _Q36_MG:
+            from vllm.q36.moe_gemm.moe import side as _q36_side
+
+            _q36_side().join()
 
         # The MoE router needs the unquantized activation.
         gate_up = self.mlp.gate_up_proj if isinstance(self.mlp, Qwen3NextMLP) else None
@@ -483,7 +564,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 )
 
         return hidden_states, residual
-
 
 class Qwen3_5Model(nn.Module, EagleModelMixin):
     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
@@ -592,12 +672,23 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        q36_pre_normed = None
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+                residual = None
             else:
-                hidden_states = self.embed_input_ids(input_ids)
-            residual = None
+                if (_Q36_MG and not self.use_sequence_parallel and 0 not in self.aux_hidden_state_layers
+                        and self.start_layer == 0 and len(self.layers) > 0):
+                    from vllm.q36.moe_gemm import moe as _q36_moe
+
+                    _fused0 = _q36_moe.embed_norm_fused(self.embed_tokens, input_ids, self.layers[0])
+                    if _fused0 is not None:
+                        _in_proj0, hidden_states, residual = _fused0
+                        q36_pre_normed = (_in_proj0, hidden_states)
+                if q36_pre_normed is None:
+                    hidden_states = self.embed_input_ids(input_ids)
+                    residual = None
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -612,11 +703,19 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
-            hidden_states, residual = layer(
-                positions=positions,
-                hidden_states=hidden_states,
-                residual=residual,
-            )
+            if layer_idx == 0 and q36_pre_normed is not None:
+                hidden_states, residual = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                    q36_pre_normed=q36_pre_normed,
+                )
+            else:
+                hidden_states, residual = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                )
             self._maybe_add_hidden_state(
                 aux_hidden_states, layer_idx + 1, hidden_states, residual
             )
@@ -626,11 +725,21 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
                 {"hidden_states": hidden_states, "residual": residual}
             )
         if self.mlp_output_is_partial:
-            # The last layer's MLP/MoE output is an un-reduced TP partial;
-            # fuse its all-reduce into the final norm.
-            hidden_states, _ = fused_allreduce_gemma_rms_norm(
-                hidden_states, residual, self.norm
-            )
+            from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+            if _q36_tp4_rt.comm_enabled():
+                from vllm.q36.tp4 import norm as _q36_tp4_norm
+
+                _tp4_res = _q36_tp4_norm.norm_plain_tp4(self.norm, hidden_states, residual)
+                if _tp4_res is not None:
+                    hidden_states, _ = _tp4_res
+                else:
+                    hidden_states, _ = fused_allreduce_gemma_rms_norm(hidden_states, residual, self.norm)
+            else:
+
+                hidden_states, _ = fused_allreduce_gemma_rms_norm(
+                    hidden_states, residual, self.norm
+                )
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
         if self.use_sequence_parallel:
@@ -652,7 +761,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-
 
 class Qwen3_5ForCausalLMBase(
     nn.Module,
@@ -807,10 +915,8 @@ class Qwen3_5ForCausalLMBase(
         positions = torch.arange(len(input_tokens), dtype=torch.long)
         return positions.unsqueeze(0).expand(3, -1), 0
 
-
 class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
     pass
-
 
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -819,11 +925,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
         # set MoE hyperparameters
         self.set_moe_parameters()
 
-
 ########################################################
 # Qwen3_5-Dense
 ########################################################
-
 
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,
@@ -987,11 +1091,9 @@ class Qwen3_5ForConditionalGeneration(
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
-
 ########################################################
 # Qwen3_5-MoE
 ########################################################
-
 
 class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
     language_model: Qwen3_5MoeForCausalLM
@@ -1038,7 +1140,6 @@ class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
         self.num_local_physical_experts = example_moe.n_local_physical_experts
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
-
 
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,

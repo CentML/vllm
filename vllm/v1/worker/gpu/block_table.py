@@ -14,7 +14,6 @@ from vllm.v1.worker.gpu.buffer_utils import (
     _load_ptr,
 )
 
-
 def make_slot_mappings(
     num_groups: int, num_tokens: int, device: torch.device
 ) -> torch.Tensor:
@@ -29,7 +28,6 @@ def make_slot_mappings(
         num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
     )
     return buffer[:, :num_tokens]
-
 
 class BlockTables:
     # Set by the elastic EP warmup so KV writes land in the null block.
@@ -251,13 +249,14 @@ class BlockTables:
         positions: torch.Tensor,
         num_tokens_padded: int,
         out: torch.Tensor | None = None,
+        pad: bool = True,
     ) -> torch.Tensor:
         if self.num_kv_cache_groups == 0:
             return (self.slot_mappings if out is None else out)[:, :num_tokens_padded]
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
-        _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
+        _compute_slot_mappings_kernel[(num_groups, num_reqs + (1 if pad else 0))](
             slot_mappings.shape[1],
             idx_mapping,
             query_start_loc,
@@ -274,6 +273,7 @@ class BlockTables:
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
             TRITON_BLOCK_SIZE=1024,
+            HAS_PAD=pad,
         )
         return slot_mappings[:, :num_tokens_padded]
 
@@ -287,7 +287,6 @@ class BlockTables:
         # with the same memory address as that used during the model's forward pass,
         # rather than allocating a new tensor.
         return self.slot_mappings[:, :num_tokens]
-
 
 @triton.jit(do_not_specialize=["num_reqs"])
 def _gather_block_tables_kernel(
@@ -347,7 +346,6 @@ def _gather_block_tables_kernel(
         )
         tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
 
-
 @triton.jit
 def _compute_slot_mappings_kernel(
     max_num_tokens,
@@ -366,13 +364,15 @@ def _compute_slot_mappings_kernel(
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
+
+    HAS_PAD: tl.constexpr = True,
 ):
     # kv cache group id
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
     slot_mapping_ptr = slot_mappings_ptr + group_id * slot_mappings_stride
 
-    if batch_idx == tl.num_programs(1) - 1:
+    if HAS_PAD and batch_idx == tl.num_programs(1) - 1:
         # Pad remaining slots to -1. This is needed for CUDA graphs.
         # Start from actual token count (not padded) to cover the gap
         # between actual tokens and padded tokens that can contain stale

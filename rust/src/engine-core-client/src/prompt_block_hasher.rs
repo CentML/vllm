@@ -15,8 +15,13 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
+use crate::prompt_memo::{Hash, MAX_CACHED_TOKENS, Memo, MemoEntry, memo_keys};
 use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
 
@@ -71,12 +76,16 @@ impl<'a> RequestExtraKeys<'a> {
 }
 
 /// Computes the hashes of a prompt's full blocks the way the engine would.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptBlockHasher {
     encoding: KeyEncoding,
     block_size: usize,
     none_hash: Vec<u8>,
     num_lookahead_tokens: usize,
+
+    memo: Option<Mutex<Memo>>,
+    hashed: AtomicU64,
+    blocks: AtomicU64,
+    reused: AtomicU64,
 }
 
 impl PromptBlockHasher {
@@ -95,11 +104,16 @@ impl PromptBlockHasher {
         let none_hash = config.none_hash.0.clone();
         // Both encodings below write the parent hash with a 1-byte length.
         let supported = block_size > 0 && none_hash.len() < 256;
-        supported.then_some(Self {
+        let use_memo = std::env::var("VLLM_PROMPT_HASH_MEMO").as_deref() != Ok("0");
+        supported.then(|| Self {
             encoding,
             block_size,
             none_hash,
             num_lookahead_tokens,
+            memo: use_memo.then(Mutex::default),
+            hashed: AtomicU64::new(0),
+            blocks: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
         })
     }
 
@@ -134,46 +148,90 @@ impl PromptBlockHasher {
             }),
             cache_salt,
         };
-        let token_ids = request.prompt_token_ids.as_ref()?.to_u32_vec()?;
-        self.hash_prompt(&token_ids, &keys)
+
+        let scope = (lora.is_some() || cache_salt.is_some()).then(|| {
+            format!(
+                "{:?}",
+                (
+                    lora.map(|lora| (&lora.lora_name, &lora.lora_path)),
+                    cache_salt
+                )
+            )
+        });
+        let token_ids = request.prompt_token_ids.as_ref()?.to_u32_cow()?;
+        self.hash_prompt(&token_ids, &keys, scope.as_deref())
     }
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in
-    /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
-    /// key this frontend can't encode exactly.
+
     fn hash_prompt(
         &self,
         token_ids: &[u32],
         keys: &RequestExtraKeys<'_>,
+        scope: Option<&str>,
     ) -> Option<Vec<BlockHash>> {
         let lookahead = self.num_lookahead_tokens;
         let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
+        let memo_keys = self.memo.as_ref().map(|_| memo_keys(token_ids, scope));
+        let cached = self
+            .memo
+            .as_ref()
+            .and_then(|memo| memo.lock().find(memo_keys.as_deref().unwrap_or(&[])));
+        let mut hashes: Vec<Hash> = Vec::with_capacity(num_blocks);
+        if let Some((length, entry)) = &cached
+            && entry.tokens.get(..*length) == Some(&token_ids[..*length])
+        {
+            let reusable = length.saturating_sub(lookahead) / self.block_size;
+            hashes.extend_from_slice(&entry.hashes[..reusable.min(entry.hashes.len())]);
+        }
+        let reused = hashes.len();
         let mut key = Vec::new();
-        let mut parent = self.none_hash.clone();
-        (0..num_blocks)
-            .map(|index| {
-                let start = index * self.block_size;
-                let end = start + self.block_size;
-                let mut extra_keys = keys.for_block(start);
-                // With lookahead, a block's extra keys become `(E, *tokens)`
-                // with the lookahead tokens after it.
-                if lookahead > 0 {
-                    let tokens = token_ids[end..end + lookahead].iter().map(|&t| ExtraKey::Int(t));
-                    extra_keys = ExtraKey::Tuple([extra_keys].into_iter().chain(tokens).collect());
+        for index in reused..num_blocks {
+            let parent = hashes.last().map_or(self.none_hash.as_slice(), |hash| hash.as_slice());
+            let start = index * self.block_size;
+            let end = start + self.block_size;
+            let mut extra_keys = keys.for_block(start);
+
+            if lookahead > 0 {
+                let tokens = token_ids[end..end + lookahead].iter().map(|&t| ExtraKey::Int(t));
+                extra_keys = ExtraKey::Tuple([extra_keys].into_iter().chain(tokens).collect());
+            }
+            key.clear();
+            match self.encoding {
+                KeyEncoding::Pickle => {
+                    encode_pickle_key(&mut key, parent, &token_ids[start..end], &extra_keys)?
                 }
-                key.clear();
-                match self.encoding {
-                    KeyEncoding::Pickle => {
-                        encode_pickle_key(&mut key, &parent, &token_ids[start..end], &extra_keys)?
-                    }
-                    KeyEncoding::Cbor => {
-                        encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
-                    }
+                KeyEncoding::Cbor => {
+                    encode_cbor_key(&mut key, parent, &token_ids[start..end], &extra_keys)
                 }
-                parent = Sha256::digest(&key).to_vec();
-                Some(BlockHash(parent.clone()))
-            })
-            .collect()
+            }
+            hashes.push(Sha256::digest(&key).into());
+        }
+        let out = hashes.iter().map(|hash| BlockHash(hash.to_vec())).collect();
+        if let (Some(memo), Some(keys)) = (&self.memo, memo_keys)
+            && !keys.is_empty()
+            && token_ids.len() <= MAX_CACHED_TOKENS
+        {
+            let entry = Arc::new(MemoEntry {
+                tokens: token_ids.to_vec(),
+                hashes,
+                keys,
+            });
+            let evicted = memo.lock().insert(entry);
+            drop(evicted);
+        }
+        self.blocks.fetch_add(num_blocks as u64, Ordering::Relaxed);
+        self.reused.fetch_add(reused as u64, Ordering::Relaxed);
+        let hashed = self.hashed.fetch_add(1, Ordering::Relaxed) + 1;
+        if hashed.is_multiple_of(2000) || hashed == 1 {
+            tracing::info!(
+                hashed,
+                blocks = self.blocks.load(Ordering::Relaxed),
+                reused = self.reused.load(Ordering::Relaxed),
+                "prompt block hasher stats"
+            );
+        }
+        Some(out)
     }
 }
 
@@ -535,5 +593,40 @@ mod tests {
         // CBOR has no memo.
         let cbor = hasher("sha256_cbor", 2, 0);
         assert!(cbor.hash_request(&lora("a", "a", None)).is_some());
+    }
+
+    #[test]
+    fn memoized_hashes_match_cold_hashes() {
+        use crate::prompt_memo::MEMO_CHECKPOINT;
+        let base: Vec<u32> = (0..3 * MEMO_CHECKPOINT as u32 + 77)
+            .map(|i| i.wrapping_mul(2_654_435_761) % 50_000)
+            .collect();
+        let mut inside = base.clone();
+        inside[2 * MEMO_CHECKPOINT + 3] += 1;
+        let mut after = base.clone();
+        after[MEMO_CHECKPOINT] += 1;
+        let prompts = [
+            base[..MEMO_CHECKPOINT + 5].to_vec(),
+            base.clone(),
+            inside,
+            after,
+        ];
+        for algo in ["sha256", "sha256_cbor"] {
+            for (block, lookahead) in [(32, 0), (32, 1), (128, 1), (48, 2), (2, 0)] {
+                let memoized = hasher(algo, block, lookahead);
+                for prompt in &prompts {
+                    for salt in [None, Some("tenant")] {
+                        let mut req = request(prompt.clone());
+                        req.cache_salt = salt.map(str::to_string);
+                        assert_eq!(
+                            memoized.hash_request(&req),
+                            hasher(algo, block, lookahead).hash_request(&req),
+                            "{algo} block {block} lookahead {lookahead} salt {salt:?}"
+                        );
+                    }
+                }
+                assert!(memoized.reused.load(Ordering::Relaxed) > 0);
+            }
+        }
     }
 }

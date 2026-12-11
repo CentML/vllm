@@ -141,7 +141,6 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
 
 logger = init_logger(__name__)
 
-
 @functools.cache
 def _aiter_gdn_fused_prefill_fn() -> ModuleType | None:
     if not (current_platform.is_rocm() and rocm_aiter_ops.is_enabled()):
@@ -152,12 +151,10 @@ def _aiter_gdn_fused_prefill_fn() -> ModuleType | None:
         return None
     return gdn_fused_prefill
 
-
 # AITER finds its fused prefill slower than the staged kernels unless
 # H * T >= 24 * max_seqlen (or max_seqlen <= 1024); 24 value heads per rank
 # meet that for every batch.
 _FUSED_PREFILL_MIN_V_HEADS = 24
-
 
 def _aiter_gdn_fused_prefill(
     q: torch.Tensor,
@@ -185,14 +182,12 @@ def _aiter_gdn_fused_prefill(
         return None
     return module.gdn_fused_prefill_fwd
 
-
 def _unit_stride(t: torch.Tensor | None) -> torch.Tensor | None:
     """`t` with a unit stride (a one-element column of a 2-D tensor has none,
     and the FlyDSL convolution specializes on its unit-stride axis)."""
     if t is None or 1 in t.stride():
         return t
     return t.clone(memory_format=torch.contiguous_format)
-
 
 @functools.cache
 def _flydsl_causal_conv1d_prefill() -> Callable | None:
@@ -211,7 +206,6 @@ def _flydsl_causal_conv1d_prefill() -> Callable | None:
     except ImportError:
         return None
     return causal_conv1d_prefill_flydsl_fn
-
 
 def _run_gdn_fused_prefill(
     fused_prefill: Callable,
@@ -244,21 +238,17 @@ def _run_gdn_fused_prefill(
         track_chunk_idx=track_chunk_idx,
     )
 
-
 _NUM_IDENTITY_SLOTS = 1024
-
 
 @functools.cache
 def _identity_slot_table(device: torch.device) -> torch.Tensor:
     return torch.arange(_NUM_IDENTITY_SLOTS, dtype=torch.int32, device=device)
-
 
 def _identity_slots(n: int, device: torch.device) -> torch.Tensor:
     """`arange(n)` as int32, without a launch per call for small n."""
     if n > _NUM_IDENTITY_SLOTS:
         return torch.arange(n, dtype=torch.int32, device=device)
     return _identity_slot_table(device)[:n]
-
 
 # Compile keys of the FlyDSL prefill kernels already warmed in this process.
 _FLYDSL_PREFILL_WARMED: set[tuple] = set()
@@ -274,24 +264,20 @@ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
-
 def supports_fused_mtp_decode() -> bool:
     """ROCm runs the Triton port; elsewhere the CUDA op must be built."""
     return current_platform.is_rocm() or hasattr(
         torch.ops._C, "fused_gdn_decode_post_conv_mtp"
     )
 
-
 def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
     if current_platform.is_rocm():
         return fused_gdn_decode_post_conv_mtp_triton
     return ops.fused_gdn_decode_post_conv_mtp
 
-
 def xpu_gdn_kernel_available() -> bool:
     """Whether vllm-xpu-kernels was built with the fused SYCL GDN op."""
     return hasattr(torch.ops._xpu_C, "gdn_attention")
-
 
 def _aiter_flydsl_unsupported_reasons(
     vllm_config: VllmConfig, head_k_dim: int | None, head_v_dim: int | None
@@ -308,7 +294,6 @@ def _aiter_flydsl_unsupported_reasons(
     if dtype != torch.bfloat16:
         reasons.append(f"model dtype is {dtype}; FlyDSL requires bfloat16")
     return reasons
-
 
 def _hip_gdn_unsupported_reasons(
     vllm_config: VllmConfig, head_k_dim: int | None, head_v_dim: int | None
@@ -327,7 +312,6 @@ def _hip_gdn_unsupported_reasons(
             f"model dtype is {dtype}; the HIP kernel requires bfloat16 or float16"
         )
     return reasons
-
 
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
@@ -499,7 +483,6 @@ def _resolve_gdn_prefill_backend(
         return backend, "cutedsl"
     return backend, "triton"
 
-
 def _log_gdn_backend_decision(
     vllm_config: VllmConfig,
     requested_backend: str,
@@ -539,7 +522,6 @@ def _log_gdn_backend_decision(
             "FlashInfer GDN prefill is JIT-compiled; first run may take a "
             "while. Set --gdn-prefill-backend triton to skip JIT.",
         )
-
 
 def fi_chunk_gated_delta_rule(
     q: torch.Tensor,
@@ -604,7 +586,6 @@ def fi_chunk_gated_delta_rule(
         return output.unsqueeze(0), final_state
     else:
         return result.unsqueeze(0), None
-
 
 @CustomOp.register("chunk_gated_delta_rule")
 class ChunkGatedDeltaRule(CustomOp):
@@ -833,7 +814,6 @@ class ChunkGatedDeltaRule(CustomOp):
         if not output_final_state:
             final_state = None
         return o, final_state
-
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
@@ -1103,6 +1083,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
+
+        self._q36 = False
+        self._q36_conv_done = None
+        if envs.VLLM_Q36_GDN_DECODE:
+            from vllm.q36.gdn.layer import maybe_attach
+
+            maybe_attach(self, vllm_config)
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1607,6 +1594,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         `qkvz_input`, if given, is `hidden_states` pre-quantized for
         in_proj_qkvz; in_proj_ba still reads `hidden_states`.
         """
+
+        if getattr(self, "_q36", False):
+            from vllm.q36.gdn.layer import forward_cuda as q36_forward_cuda
+
+            return q36_forward_cuda(self, hidden_states, qkvz_input)
+
         num_tokens = hidden_states.size(0)
         # ============================================================
         # Part 1: Input Projection
@@ -2416,6 +2409,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         else:
             mixed_qkv_non_spec = None
+
+        if getattr(self, "_q36_conv_done", None) is not None:
+            self._q36_conv_done.record()
 
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
@@ -3407,7 +3403,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens],
         )
 
-
 @eager_break_during_capture
 def qwen_gdn_attention_core(
     qkv_or_qkvz: torch.Tensor,
@@ -3448,13 +3443,11 @@ def qwen_gdn_attention_core(
             core_attn_out=core_attn_out,
         )
 
-
 direct_register_custom_op(
     op_name="qwen_gdn_attention_core",
     op_func=qwen_gdn_attention_core,
     mutates_args=["a_or_z_out", "core_attn_out"],
 )
-
 
 @eager_break_during_capture
 def qwen_gdn_attention_core_fused_norm_rocm(
@@ -3469,13 +3462,11 @@ def qwen_gdn_attention_core_fused_norm_rocm(
     self = forward_context.no_compile_layers[layer_name]
     self._forward_core_rocm(qkvz=qkvz, ba=ba, z_out=None, core_attn_out=normed_out)
 
-
 direct_register_custom_op(
     op_name="qwen_gdn_attention_core_fused_norm_rocm",
     op_func=qwen_gdn_attention_core_fused_norm_rocm,
     mutates_args=["normed_out"],
 )
-
 
 @eager_break_during_capture
 def qwen_gdn_attention_core_fused_norm_packed(
@@ -3492,7 +3483,6 @@ def qwen_gdn_attention_core_fused_norm_packed(
         ba=ba,
         core_attn_out=core_attn_out,
     )
-
 
 direct_register_custom_op(
     op_name="qwen_gdn_attention_core_fused_norm_packed",

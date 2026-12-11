@@ -77,6 +77,11 @@ pub(crate) struct OutputSender {
 }
 
 impl OutputSender {
+    #[inline]
+    pub fn is_first(&self) -> bool {
+        !self.delivered_first
+    }
+
     /// Send one output, or hold it back until the held-back outputs reach the
     /// stream interval. The first output and the terminal output are always
     /// delivered immediately, the latter together with any held-back outputs.

@@ -56,17 +56,40 @@ impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
         skip_special_tokens: bool,
         min_bytes_to_buffer: usize,
     ) -> Self {
-        Self {
+        let mut stream = Self {
             tokenizer,
             skip_special_tokens,
             min_bytes_to_buffer,
-            ids: prompt_token_ids.to_vec(),
+            ids: Vec::new(),
             prefix: String::new(),
             prefix_index: 0,
             prefix_seeded: prompt_token_ids.is_empty(),
             pending_string: None,
             decoded: AttributedTextBuffer::default(),
+        };
+
+        let prompt_len = prompt_token_ids.len();
+        if prompt_len > SAFE_SUFFIX_MIN {
+            let max_try = SAFE_SUFFIX_MAX.min(prompt_len - 1);
+            for suffix_len in SAFE_SUFFIX_MIN..=max_try {
+                let start = prompt_len - suffix_len;
+                if let Ok((decoded, context_ids)) =
+                    stream.decode_prompt_context(&prompt_token_ids[start..])
+                    && !decoded.contains('\u{FFFD}')
+                    && context_ids.len() >= SAFE_SUFFIX_MIN
+                {
+                    stream.prefix = decoded;
+                    stream.ids = context_ids;
+                    stream.prefix_index = stream.ids.len();
+                    stream.prefix_seeded = true;
+                    return stream;
+                }
+            }
         }
+        if !prompt_token_ids.is_empty() {
+            stream.ids = prompt_token_ids.to_vec();
+        }
+        stream
     }
 }
 

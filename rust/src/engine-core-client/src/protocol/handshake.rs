@@ -169,6 +169,9 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_verify_shm: Option<EarlyVerifyShmConfig>,
 }
 
 impl EngineCoreReadyResponse {
@@ -182,6 +185,15 @@ impl EngineCoreReadyResponse {
             Some(device_type) => device_type.to_uppercase(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyVerifyShmConfig {
+    pub shm_name: String,
+    pub engine_index: u32,
+    pub ring_capacity: u32,
+    pub entry_size: u32,
+    pub version: u32,
 }
 
 fn supports_prompt_logprobs_default() -> bool {

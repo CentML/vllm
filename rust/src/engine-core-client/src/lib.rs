@@ -3,16 +3,19 @@
 
 mod client;
 mod coordinator;
+mod early_shm;
 mod error;
 pub mod kv_events;
 mod metrics;
 pub mod mock_engine;
 mod prompt_block_hasher;
+mod prompt_memo;
 pub mod protocol;
 pub mod runtime;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
 mod transport;
+pub mod ttft_trace;
 
 pub use client::{
     AbortCause, CoordinatorMode, EngineCoreClient, EngineCoreClientConfig, EngineCoreOutputStream,

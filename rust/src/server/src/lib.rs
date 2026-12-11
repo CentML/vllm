@@ -474,6 +474,11 @@ async fn serve(
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
         let svc = TonicServer::builder()
+            .tcp_nodelay(true)
+            .http2_adaptive_window(Some(true))
+            .initial_connection_window_size(Some(16 << 20))
+            .initial_stream_window_size(Some(4 << 20))
+            .max_frame_size(Some(1 << 20))
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
             .layer(middleware::request_runtime_layer(state.clone()))

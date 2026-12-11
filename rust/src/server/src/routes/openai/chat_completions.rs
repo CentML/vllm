@@ -85,6 +85,7 @@ pub async fn chat_completions(
         .await;
 
     let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    vllm_engine_core_client::ttft_trace::mark(&prepared.request_id, "t0_http_recv", 0);
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",
@@ -428,6 +429,8 @@ async fn chat_completion_chunk_stream(
     let mut suppress_current_update_metadata = false;
     let mut continuous_usage = ContinuousUsage::new(count_reasoning_tokens);
     let mut delta_log = log_outputs.logs_deltas().then(|| StreamDeltaLog::new(log_outputs));
+    let mut emitted_first_sse = false;
+    let mut seen_start_sse = false;
 
     /// Yield a chunk with optional continuous usage attached.
     macro_rules! yield_chunk {
@@ -435,6 +438,10 @@ async fn chat_completion_chunk_stream(
             let mut chunk = $chunk;
             if include_continuous_usage {
                 chunk.usage = Some(continuous_usage.to_usage());
+            }
+            if seen_start_sse && !emitted_first_sse {
+                emitted_first_sse = true;
+                vllm_engine_core_client::ttft_trace::mark(envelope.id(), "t9_sse_emit", 1);
             }
             y.yield_ok(chunk).await;
         }};
@@ -460,6 +467,7 @@ async fn chat_completion_chunk_stream(
                     prompt_text: prompt_text.take(),
                 });
                 yield_chunk!(chunk);
+                seen_start_sse = true;
                 // When echo=true, emit the last assistant message content as a delta chunk.
                 if let Some(echo_text) = &echo {
                     yield_chunk!(block_delta_chunk(

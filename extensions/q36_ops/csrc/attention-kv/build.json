@@ -1,0 +1,5 @@
+{
+  "include_dirs": ["q36/include", "q36"],
+  "exclude": ["q36/*/*.cu"],
+  "nvcc_flags": ["-DQ36K_PORT_VLLM=1"]
+}

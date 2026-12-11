@@ -1,0 +1,83 @@
+{
+ "candidate_keys": [
+  "('CuteDSLMxfp8GemmRunner', ('torch.bfloat16', True, 'low_m_only'))",
+  "('CuteDSLMxfp8Sm107GemmRunner', ('torch.bfloat16',))",
+  "('CuteDSLMxfp8WarpSplitKRunner', ('torch.bfloat16', True))"
+ ],
+ "key": "('mxfp8_gemm', 'CuteDSLMxfp8GemmRunner', ((16, 2048), (2048, 248320), (-1,), (15892480,), (0,), (-1, 248320), (41943040,)), ('torch.bfloat16', True, 'low_m_only'))",
+ "key_fields": {
+  "__tuple__": [
+   "mxfp8_gemm",
+   "CuteDSLMxfp8GemmRunner",
+   {
+    "__tuple__": [
+     {
+      "__tuple__": [
+       16,
+       2048
+      ]
+     },
+     {
+      "__tuple__": [
+       2048,
+       248320
+      ]
+     },
+     {
+      "__tuple__": [
+       -1
+      ]
+     },
+     {
+      "__tuple__": [
+       15892480
+      ]
+     },
+     {
+      "__tuple__": [
+       0
+      ]
+     },
+     {
+      "__tuple__": [
+       -1,
+       248320
+      ]
+     },
+     {
+      "__tuple__": [
+       41943040
+      ]
+     }
+    ]
+   },
+   {
+    "__tuple__": [
+     "torch.bfloat16",
+     true,
+     "low_m_only"
+    ]
+   }
+  ]
+ },
+ "profiling_policy": [
+  "cuda_graph_profile_replays",
+  1,
+  "l2_cache_policy",
+  "cold-chain:16"
+ ],
+ "runner": "CuteDSLMxfp8GemmRunner",
+ "tactic": [
+  [
+   128,
+   16
+  ],
+  [
+   1,
+   1
+  ],
+  true,
+  false,
+  1
+ ]
+}

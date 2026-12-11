@@ -45,7 +45,6 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
 FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
 
-
 def plan_flashinfer_checkpoints(
     offsets: list[int],
     query_lens: list[int],
@@ -92,7 +91,6 @@ def plan_flashinfer_checkpoints(
         slots if always_return_slots or -1 in slots else None,
     )
 
-
 @dataclass(slots=True)
 class GDNFlashInferCheckpointPlan:
     every_n_tokens: int
@@ -102,7 +100,6 @@ class GDNFlashInferCheckpointPlan:
     rows: torch.Tensor
     # Per emitted state, its buffer row or -1 (skipped).
     slots: torch.Tensor | None
-
 
 def build_flashinfer_kda_checkpoint_plan(
     checkpoint: MambaPrefillCheckpointMetadata,
@@ -128,7 +125,6 @@ def build_flashinfer_kda_checkpoint_plan(
         slots=rows_and_slots[len(rows) :],
     )
 
-
 class GDNAttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -145,7 +141,6 @@ class GDNAttentionBackend(AttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return True
-
 
 @dataclass
 class GDNAttentionMetadata:
@@ -207,6 +202,10 @@ class GDNAttentionMetadata:
     non_spec_query_lens_cpu: list[int] | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
 
+    q36_slots: torch.Tensor | None = None
+    q36_rslots: torch.Tensor | None = None
+
+    q36_prefill_pos0: torch.Tensor | None = None
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
@@ -338,6 +337,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             device=device,
         )
 
+        from vllm import envs as _envs
+
+        self._q36 = bool(_envs.VLLM_Q36_GDN_DECODE) and self.use_spec_decode
+        if self._q36:
+            self.q36_slots = torch.zeros(
+                (self.decode_cudagraph_max_bs,), dtype=torch.int32, device=device
+            )
+            self.q36_rslots = torch.zeros_like(self.q36_slots)
+            self._q36_dummy_rslot = vllm_config.scheduler_config.max_num_seqs
+
+        self._q36_prefill_pos0 = bool(getattr(_envs, "VLLM_Q36_GDN_PREFILL_Q36", False))
+
         self.use_replayssm: bool = (
             vllm_config.cache_config.use_replayssm
             and not vllm_config.cache_config.use_kda_recoverssm
@@ -436,6 +447,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         num_accepted_tokens: torch.Tensor | None = None,
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
+        q36_req_slots: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         m = common_attn_metadata
 
@@ -631,6 +643,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None
+        q36_prefill_pos0: torch.Tensor | None = None
         prefill_query_start_loc: torch.Tensor | None = None
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
@@ -697,6 +710,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
                 prefill_has_initial_state = has_initial_state
+
+            if self._q36_prefill_pos0:
+                ctx = context_lens_tensor
+                if spec_sequence_masks_cpu is not None:
+                    ctx = ctx[~spec_sequence_masks_cpu]
+                if spec_sequence_masks is None and num_decodes > 0:
+                    ctx = ctx[num_decodes:]
+                q36_prefill_pos0 = ctx.to(torch.int32)
+
         else:
             has_initial_state = None
 
@@ -838,6 +860,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
             non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
 
+        q36_slots = q36_rslots = None
+        if self._q36 and num_spec_decodes > 0:
+            assert spec_state_indices_tensor is not None
+            staged = self._stage_spec_decode(
+                num_prefills, num_decodes, num_spec_decodes, num_spec_decode_tokens
+            )
+            q36_slots, q36_rslots = self._q36_stage(
+                spec_state_indices_tensor,
+                num_spec_decodes,
+                q36_req_slots,
+                spec_sequence_masks_cpu,
+                staged,
+                batch_size,
+            )
+
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -874,8 +911,43 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_lens_cpu=non_spec_query_lens_host,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            q36_slots=q36_slots,
+            q36_rslots=q36_rslots,
+            q36_prefill_pos0=q36_prefill_pos0,
         )
         return attn_metadata
+
+    def _q36_stage(
+        self,
+        spec_state_indices: torch.Tensor,
+        num_spec: int,
+        req_slots: torch.Tensor | None,
+        mask_cpu: torch.Tensor | None,
+        staged: bool,
+        batch_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+
+        dummy = self._q36_dummy_rslot
+        if req_slots is None:
+            rs = None
+        elif mask_cpu is None or bool(mask_cpu[:num_spec].all()):
+            rs = req_slots[:num_spec]
+        else:
+            rs = req_slots[mask_cpu[: req_slots.shape[0]]]
+        if staged:
+            self.q36_slots[:batch_size].copy_(spec_state_indices[:batch_size, 0])
+            if rs is None:
+                self.q36_rslots[:batch_size].fill_(dummy)
+            else:
+                self.q36_rslots[:num_spec].copy_(rs, non_blocking=True)
+                self.q36_rslots[num_spec:batch_size].fill_(dummy)
+            return self.q36_slots[:batch_size], self.q36_rslots[:batch_size]
+        slots = spec_state_indices[:num_spec, 0].contiguous()
+        if rs is None:
+            rslots = torch.full_like(slots, dummy)
+        else:
+            rslots = rs.to(torch.int32).contiguous()
+        return slots, rslots
 
     def _stage_spec_decode(
         self,
@@ -950,11 +1022,26 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
+        q36_slots = None
+        if self._q36 and m.q36_rslots is not None and spec_indices is not None:
+            if self._stage_spec_decode(
+                m.num_prefills,
+                m.num_decodes,
+                m.num_spec_decodes,
+                m.num_spec_decode_tokens,
+            ):
+                bs = m.q36_rslots.shape[0]
+                self.q36_slots[:bs].copy_(spec_indices[:bs, 0])
+                q36_slots = self.q36_slots[:bs]
+            else:
+                q36_slots = spec_indices[: m.num_spec_decodes, 0].contiguous()
+
         return replace(
             m,
             spec_state_indices_tensor=spec_indices,
             non_spec_state_indices_tensor=non_spec_indices,
             prefill_state_indices=prefill_indices,
+            q36_slots=q36_slots,
         )
 
     def build_for_cudagraph_capture(

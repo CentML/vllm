@@ -9,10 +9,12 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
 use tonic::{Request, Response, Status};
-use tracing::{Span, info, info_span, warn};
+use tracing::{Span, debug, info_span, warn};
 use tracing_futures::Instrument as _;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
+use std::sync::LazyLock;
+use vllm_engine_core_client::ttft_trace;
 use vllm_llm::current_unix_timestamp_secs;
 use vllm_text::{
     DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
@@ -25,6 +27,10 @@ use crate::state::AppState;
 pub(crate) type InferenceGrpcService = InferenceServer<InferenceServiceImpl>;
 
 const DATA_PARALLEL_RANK_METADATA_KEY: &str = "x-data-parallel-rank";
+
+static GRPC_COALESCE_START: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("VLLM_GRPC_COALESCE_START").as_deref() != Ok("0")
+});
 
 /// gRPC inference service backed by the shared application state.
 pub struct InferenceServiceImpl {
@@ -114,6 +120,7 @@ impl InferenceServiceImpl {
             proto_request.request_id = Uuid::new_v4().to_string();
         }
         let request_id = proto_request.request_id.clone();
+        ttft_trace::mark(&request_id, "t0_grpc_recv", 0);
         let model = if proto_request.model.is_empty() {
             self.state.primary_model_name().to_string()
         } else {
@@ -130,7 +137,7 @@ impl InferenceServiceImpl {
             media_count,
             ?data_parallel_rank,
         );
-        info!(parent: &request_span, "gRPC inference request received");
+        debug!(parent: &request_span, "gRPC inference request received");
 
         let result = async {
             let media = std::mem::take(&mut proto_request.media);
@@ -271,7 +278,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             collected.sampling_mask.as_ref(),
             &response_opts,
         )?;
-        info!(
+        debug!(
             parent: &request_span,
             elapsed_ms = started_at.elapsed().as_millis() as u64,
             "gRPC inference request completed"
@@ -299,6 +306,11 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .prepare_request(proto_req, data_parallel_rank, true, "GenerateStream")
             .await?;
 
+        let trace_req_id = if ttft_trace::enabled() {
+            text_request.request_id.clone()
+        } else {
+            String::new()
+        };
         let stream = self
             .state
             .chat
@@ -308,9 +320,14 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
 
-        let response_stream =
-            generate_stream_responses(stream, response_opts, request_span.clone(), started_at)
-                .instrument(request_span);
+        let response_stream = generate_stream_responses(
+            stream,
+            response_opts,
+            request_span.clone(),
+            started_at,
+            trace_req_id,
+        )
+        .instrument(request_span);
         Ok(Response::new(Box::pin(response_stream)))
     }
 }
@@ -325,11 +342,15 @@ async fn generate_stream_responses(
     response_opts: ResponseOpts,
     request_span: Span,
     started_at: Instant,
+    trace_req_id: String,
     mut y: TryYielder<pb::GenerateResponse, Status>,
 ) -> Result<(), Status> {
     pin_mut!(stream);
     // The terminal output carries the whole request's rows.
     let mut sampling_mask: Option<SamplingMask> = None;
+    let coalesce_start = *GRPC_COALESCE_START;
+    let mut pending_prompt_info: Option<pb::PromptInfo> = None;
+    let mut emitted_first_token = false;
 
     while let Some(event) = stream.next().await {
         let response = match event {
@@ -346,6 +367,10 @@ async fn generate_stream_responses(
                     prompt_cache_usage,
                     &response_opts,
                 );
+                if coalesce_start {
+                    pending_prompt_info = Some(prompt_info);
+                    continue;
+                }
                 Ok(pb::GenerateResponse {
                     prompt_info: Some(prompt_info),
                     outputs: None,
@@ -365,6 +390,10 @@ async fn generate_stream_responses(
                 if let Some(mut mask) = delta_sampling_mask {
                     sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
                 }
+                if !emitted_first_token && !token_ids.is_empty() {
+                    emitted_first_token = true;
+                    ttft_trace::mark(&trace_req_id, "t9_grpc_emit", token_ids.len());
+                }
                 convert::to_sequence_output(
                     &decoded.text,
                     &token_ids,
@@ -374,14 +403,21 @@ async fn generate_stream_responses(
                     &response_opts,
                 )
                 .map(|outputs| pb::GenerateResponse {
-                    prompt_info: None,
+                    prompt_info: pending_prompt_info.take(),
                     outputs: Some(outputs),
                 })
             }
         };
         y.yield_ok(response?).await;
     }
-    info!(
+    if let Some(prompt_info) = pending_prompt_info.take() {
+        y.yield_ok(pb::GenerateResponse {
+            prompt_info: Some(prompt_info),
+            outputs: None,
+        })
+        .await;
+    }
+    debug!(
         parent: &request_span,
         elapsed_ms = started_at.elapsed().as_millis() as u64,
         "gRPC inference stream closed"
@@ -483,6 +519,7 @@ mod tests {
             ResponseOpts::default(),
             Span::none(),
             Instant::now(),
+            String::new(),
         )
         .map_ok(|response| response.outputs.expect("outputs").sampling_mask)
         .try_collect()

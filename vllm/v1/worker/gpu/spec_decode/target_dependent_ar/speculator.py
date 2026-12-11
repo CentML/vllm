@@ -3,6 +3,8 @@
 from typing import Any
 
 import torch
+
+import vllm.envs as envs
 import torch.nn as nn
 
 from vllm.config import VllmConfig
@@ -19,13 +21,14 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
-
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     """Autoregressive (AR) drafting that depends on target model state.
 
     Base for Eagle, MTP, and Gemma4 drafters, which consume the target's
     hidden states (and, for Gemma4, its KV cache) at each draft step.
     """
+
+    _q36_tail_ok = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -38,6 +41,17 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
 
         self.inputs_embeds: torch.Tensor | None = None
+
+        if envs.VLLM_Q36_ATTN_KV4_MTP:
+            from vllm.q36.attention_kv.fi_hooks import set_draft_rows_source
+
+            set_draft_rows_source(self.last_token_indices, self.input_buffers.positions)
+
+        self._q36_first_compact = None
+
+        from vllm.q36.mtp_tail2.fold import ensure_pass_steps
+
+        ensure_pass_steps(self)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -99,6 +113,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # Every draft logits write goes through sample_draft.
         return True
 
+    def _q36_first_tail(self) -> bool:
+
+        from vllm.q36.flags_decode_step import mtp_tail_flags
+
+        return mtp_tail_flags()[1]
+
+    def _q36_begin(self) -> bool:
+
+        from vllm.q36.mtp_tail2.fold import begin_enabled
+
+        return begin_enabled() and self._q36_first_tail()
+
     @torch.inference_mode()
     def propose(
         self,
@@ -152,26 +178,46 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         else:
             hidden_states = last_hidden_states
+
+        q36_first = (
+            self._q36_first_tail()
+            and not dummy_run
+            and num_reqs > 0
+            and self.pcp_manager is None
+            and input_batch.idx_mapping.shape[0] == num_reqs
+        )
         self._copy_request_inputs(
             num_reqs,
             input_batch.idx_mapping,
             temperature,
             seeds,
             dummy_run=dummy_run,
+            q36_skip_idx=q36_first,
         )
 
         # Get the input ids and last token indices for the speculator.
-        prepare_prefill_inputs(
-            self.last_token_indices,
-            self.current_draft_step,
-            self.input_buffers,
-            input_batch,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            self.max_num_reqs,
-        )
+
+        q36_begin = q36_first and self._q36_begin()
+        if q36_begin:
+            pass
+        elif q36_first:
+            from vllm.q36.decode_step.mtp_tail import prepare_prefill_inputs_idx
+
+            prepare_prefill_inputs_idx(
+                self, input_batch, num_sampled, num_rejected, last_sampled, next_prefill_tokens
+            )
+        else:
+            prepare_prefill_inputs(
+                self.last_token_indices,
+                self.current_draft_step,
+                self.input_buffers,
+                input_batch,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                self.max_num_reqs,
+            )
 
         if self.pcp_manager is not None:
             self.pcp_manager.prepare_draft_prefill(
@@ -181,7 +227,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+        if not q36_begin:
+            self.hidden_states[:num_tokens_padded].copy_(hidden_states)
 
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
@@ -225,11 +272,29 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        if q36_begin:
+            from vllm.q36.mtp_tail2 import fold as _q36_fold
+
+            if not _q36_fold.begin(
+                self, input_batch, num_sampled, num_rejected, last_sampled, next_prefill_tokens,
+                _q36_fold.prefill_sample_rows(self, num_reqs, prefill_batch_desc), hidden_states, num_tokens_padded,
+                int(max_query_len),
+            ):
+                self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+            self._q36_t3_begun = True
+        elif self._q36_begin() and self.pcp_manager is None and self._q36_first_tail() and num_reqs > 0:
+            from vllm.q36.decode_step import mtp_tail as _q36_mt
+            from vllm.q36.mtp_tail2 import fold as _q36_fold
+
+            _q36_mt.first_src_positions(self, _q36_fold.prefill_sample_rows(self, num_reqs, prefill_batch_desc))
+            self._q36_t3_begun = True
+
         self.on_prefill_begin(num_reqs)
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
             self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
+            self._q36_t3_begun = False
         else:
             # The target model's attention metadata and slot mappings
             # can directly be used for draft prefill, because of the
@@ -281,6 +346,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
+
+        from vllm.q36.flags_mtp_tail2 import mtp_tail2_flags
+
+        if mtp_tail2_flags()[3]:
+            from vllm.q36.mtp_tail2.head import begin_model_call
+
+            begin_model_call()
         if self.pcp_manager is not None:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
                 self.input_buffers, num_tokens
@@ -348,11 +420,24 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         skip_sample: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
-        positions = self.input_buffers.positions[last_token_indices]
-        # The output hidden state at position P (= positions) and the token id
-        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
-        # position before the sampled token, so the net adjustment is +1.
-        sample_src_positions = positions + 1
+
+        q36_first = (
+            not skip_sample and self.pcp_manager is None and self._q36_first_tail()
+        )
+        if q36_first:
+            from vllm.q36.decode_step import mtp_tail as _q36_mt
+
+            if self._q36_begin() and (
+                torch.cuda.is_current_stream_capturing() or getattr(self, "_q36_t3_begun", False)
+            ):
+                sample_src_positions = self.sample_src_positions[:num_reqs]
+            else:
+                sample_src_positions = _q36_mt.first_src_positions(self, num_reqs)
+            self._q36_t3_begun = False
+        else:
+            positions = self.input_buffers.positions[last_token_indices]
+
+            sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
 
         last_hidden_states, hidden_states = self._run_model(
@@ -371,7 +456,31 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             # No drafts are needed; this pass only keeps the drafter KV in sync.
             return
 
-        sample_hidden_states = last_hidden_states[last_token_indices]
+        q36_compact = self._q36_first_compact is not None and self._q36_first_compact()
+        if q36_compact:
+            sample_hidden_states = last_hidden_states[:num_reqs]
+        else:
+            sample_hidden_states = last_hidden_states[last_token_indices]
+
+        if q36_first:
+            if last_hidden_states is hidden_states:
+                q36_src = sample_hidden_states
+            elif q36_compact:
+                q36_src = hidden_states[:num_reqs]
+            else:
+                q36_src = hidden_states[last_token_indices]
+            drafts = self.sample_draft(
+                sample_hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.current_draft_step,
+                self.draft_logits,
+            )
+            _q36_mt.first_epilogue(self, num_reqs, drafts, q36_src)
+            return
+
         self.draft_tokens[:num_reqs, 0] = self.sample_draft(
             sample_hidden_states,
             sample_src_positions,
@@ -383,6 +492,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
         if last_hidden_states is hidden_states:
             self.hidden_states[:num_reqs] = sample_hidden_states
+        elif q36_compact:
+            self.hidden_states[:num_reqs] = hidden_states[:num_reqs]
         else:
             self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
         self.input_buffers.positions[:num_reqs] = positions
@@ -397,6 +508,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
+        q36_step: int | None = None,
     ) -> None:
         self._prepare_eplb_forward(num_reqs)
 
@@ -413,6 +525,25 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # Sample the draft tokens.
         sample_hidden_states = last_hidden_states[:num_reqs]
         sample_src_positions = self.sample_src_positions[:num_reqs]
+
+        q36_adv = None
+        if q36_step is not None:
+            from vllm.q36.mtp_tail2.fold import select_advance
+
+            q36_adv = select_advance(self, hidden_states, num_reqs, q36_step, num_speculative_steps)
+        if q36_adv is not None:
+            self.sample_draft(
+                sample_hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                q36_adv["step_t"],
+                self.draft_logits,
+                q36_adv=q36_adv,
+            )
+            return
+
         draft_tokens = self.sample_draft(
             sample_hidden_states,
             sample_src_positions,
@@ -423,6 +554,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.draft_logits,
         )
 
+        if q36_step is not None:
+            from vllm.q36.flags_mtp_tail2 import mtp_tail2_flags
+
+            if mtp_tail2_flags()[2]:
+                from vllm.q36.mtp_tail2.kernels import advance_meta
+
+                advance_meta(self, draft_tokens, hidden_states, num_reqs, q36_step, num_speculative_steps)
+                return
+            from vllm.q36.decode_step.mtp_tail import advance
+
+            advance(self, draft_tokens, hidden_states, num_reqs, q36_step, num_speculative_steps)
+            return
         # Update the inputs for the next step.
         update_draft_inputs(
             draft_tokens,
@@ -437,7 +580,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_speculative_steps,
             advance_draft_positions=self.advance_draft_positions,
         )
-
 
 @triton.jit
 def _prepare_prefill_inputs_kernel(
@@ -521,7 +663,6 @@ def _prepare_prefill_inputs_kernel(
             mask = block < max_num_reqs
             tl.store(last_token_indices_ptr + block, 0, mask=mask)
 
-
 def prepare_prefill_inputs(
     # [num_reqs]
     last_token_indices: torch.Tensor,
@@ -559,7 +700,6 @@ def prepare_prefill_inputs(
         BLOCK_SIZE=1024,
     )
     return last_token_indices
-
 
 @triton.jit
 def _prepare_decode_inputs_kernel(
@@ -614,7 +754,6 @@ def _prepare_decode_inputs_kernel(
         tl.store(positions_ptr + req_idx, position)
         seq_len = tl.minimum(seq_len + 1, max_model_len)
     tl.store(seq_lens_ptr + req_idx, seq_len)
-
 
 @triton.jit
 def _update_draft_inputs_kernel(
@@ -687,7 +826,6 @@ def _update_draft_inputs_kernel(
         seq_len = tl.load(seq_lens_ptr + req_idx)
         seq_len = tl.minimum(seq_len + 1, max_model_len)
         tl.store(seq_lens_ptr + req_idx, seq_len)
-
 
 def update_draft_inputs(
     draft_tokens: torch.Tensor,

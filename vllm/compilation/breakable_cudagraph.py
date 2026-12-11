@@ -49,7 +49,6 @@ from vllm.utils.torch_utils import weak_ref_tensor, weak_ref_tensors
 
 logger = init_logger(__name__)
 
-
 def is_breakable_cudagraph_enabled(
     compilation_config: CompilationConfig | None = None,
 ) -> bool:
@@ -62,15 +61,12 @@ def is_breakable_cudagraph_enabled(
     # VllmConfig): fall back to the environment variable.
     return bool(envs.VLLM_USE_BREAKABLE_CUDAGRAPH)
 
-
 F = TypeVar("F", bound=Callable[..., Any])
-
 
 def _weak_ref_capture_arg(arg: Any) -> Any:
     if isinstance(arg, QuantizedActivation):
         return arg.weak_ref()
     return weak_ref_tensor(arg)
-
 
 def eager_break_during_capture(fn: F) -> F:
     """Decorator that turns a custom-op Python kernel into a "break point"
@@ -121,15 +117,15 @@ def eager_break_during_capture(fn: F) -> F:
         # weak_ref is safe to deref on replay.
         weak_args = tuple(_weak_ref_capture_arg(a) for a in args)
         weak_kwargs = {k: _weak_ref_capture_arg(v) for k, v in kwargs.items()}
-        return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
-
+        return capture.add_eager(
+            lambda: fn(*weak_args, **weak_kwargs),
+            meta=(getattr(fn, "__name__", ""), weak_args, weak_kwargs),
+        )
     return wrapper  # type: ignore[return-value]
-
 
 # ---------------------------------------------------------------------------
 # Capture context
 # ---------------------------------------------------------------------------
-
 
 class BreakableCUDAGraphCapture:
     """Stream-capture context that supports eager breaks via `add_eager`.
@@ -159,11 +155,11 @@ class BreakableCUDAGraphCapture:
     def __init__(self, pool: Any | None = None) -> None:
         self.pool = pool
         self.segments: list[Callable[[], Any]] = []
+        self._seg_meta: list[tuple[Any, ...]] = []
         self._num_graphs: int = 0
         self._num_eager_breaks: int = 0
         self._current_graph: torch.cuda.CUDAGraph | None = None
         self._capturing: bool = False
-
     # --- context manager protocol ----------------------------------------
 
     def __enter__(self) -> BreakableCUDAGraphCapture:
@@ -197,11 +193,14 @@ class BreakableCUDAGraphCapture:
         assert self._current_graph is not None
         self._current_graph.capture_end()
         self.segments.append(self._current_graph.replay)
+        self._seg_meta.append(("graph", self._current_graph))
         self._num_graphs += 1
         self._current_graph = None
         self._capturing = False
 
-    def add_eager(self, fn: Callable[[], Any]) -> Any:
+    def add_eager(
+        self, fn: Callable[[], Any], meta: tuple[Any, ...] | None = None
+    ) -> Any:
         """End the current capture segment, run `fn` eagerly on the
         capture stream, record `fn` for replay, and start a new segment.
 
@@ -212,6 +211,7 @@ class BreakableCUDAGraphCapture:
         self._end_segment()
         result = fn()
         self.segments.append(fn)
+        self._seg_meta.append(("eager", meta))
         self._num_eager_breaks += 1
         self._begin_segment()
         return result
@@ -219,10 +219,17 @@ class BreakableCUDAGraphCapture:
     # --- replay ----------------------------------------------------------
 
     def replay(self) -> None:
-        for r in self.segments:
-            r()
 
-    # --- introspection ---------------------------------------------------
+        from vllm.q36.attention_kv import mixed_cpp as _q36_mcpp
+
+        start = 0
+        if _q36_mcpp.enabled():
+            rc = _q36_mcpp.try_replay(self)
+            if rc == 2:
+                return
+            start = rc
+        for r in self.segments[start:]:
+            r()
 
     @property
     def num_graphs(self) -> int:
@@ -238,11 +245,9 @@ class BreakableCUDAGraphCapture:
             f"eager_breaks={self.num_eager_breaks})"
         )
 
-
 # ---------------------------------------------------------------------------
 # Wrapper that mirrors CUDAGraphWrapper's interface
 # ---------------------------------------------------------------------------
-
 
 @dataclasses.dataclass(slots=True)
 class _BreakableEntry:
@@ -250,7 +255,6 @@ class _BreakableEntry:
     capture: BreakableCUDAGraphCapture | None = None
     output: Any = None
     input_addresses: list[int] | None = None
-
 
 class BreakableCUDAGraphWrapper:
     """Drop-in replacement for `CUDAGraphWrapper` that uses

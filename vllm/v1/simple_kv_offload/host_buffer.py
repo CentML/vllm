@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """One host mapping backing a rank's CPU KV caches."""
 
+import ctypes
 import mmap
 import os
 
@@ -22,7 +23,6 @@ HUGEPAGE_SIZES = {"2MB": 2 << 20, "1GB": 1 << 30}
 _MAP_HUGETLB = 0x40000
 _MAP_HUGE_SHIFT = 26
 
-
 def parse_hugepage_size(value: object) -> int | None:
     """Parse `cpu_hugepage_block_size`; `None` or `"none"` disables it."""
     key = str(value or "none").upper()
@@ -35,11 +35,14 @@ def parse_hugepage_size(value: object) -> int | None:
         )
     return HUGEPAGE_SIZES[key]
 
-
-def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Tensor:
+def alloc_host_buffer(
+    nbytes: int, hugepage_size: int | None = None, q36_numa: tuple | None = None
+) -> torch.Tensor:
     """Map and populate an int8 CPU tensor of whole backing pages.
 
     HugeTLB pages never fall back to ordinary pages.
+    q36_numa: (mode, device) of VLLM_Q36_HOST_KV_NUMA (q36:load-path): mbind the mapping to the GPU's NUMA node
+    before it is populated, and log where a sample of its pages landed.
     """
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
@@ -62,6 +65,13 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
             buf.madvise(mmap.MADV_HUGEPAGE)
         except OSError as e:
             logger.warning("MADV_HUGEPAGE failed: %s", e)
+    q36_where = None
+    if q36_numa is not None:
+        from vllm.q36.copy_engine import gpu_numa_node, numa_place
+
+        q36_addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        q36_node = gpu_numa_node(q36_numa[1])
+        q36_where = numa_place(q36_addr, nbytes, q36_numa[0], q36_node)
     populate = _madvise_populate_write if hugepage_size else _get_populate_write_fn(buf)
     try:
         # A pool or cgroup shortfall fails here instead of as SIGBUS or an
@@ -72,4 +82,15 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
             f"Cannot populate {nbytes / 2**30:.2f} GiB of {kind} pages: "
             f"{e}. The container's memory or hugetlb limit is too small."
         ) from e
+    if q36_numa is not None:
+        from vllm.q36.copy_engine import numa_sample
+
+        logger.info(
+            "q36 host KV tier: %.1f GiB host buffer placed by VLLM_Q36_HOST_KV_NUMA=%s (%s); sampled pages per "
+            "node: %s",
+            nbytes / 2**30,
+            q36_numa[0],
+            q36_where,
+            numa_sample(q36_addr, nbytes),
+        )
     return torch.frombuffer(buf, dtype=torch.int8)

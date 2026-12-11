@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import vllm.envs as envs
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -43,7 +44,6 @@ if TYPE_CHECKING:
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
-
 
 class SingleTypeKVCacheManager(ABC):
     """An abstract base class for a manager that handle the kv cache management
@@ -237,6 +237,13 @@ class SingleTypeKVCacheManager(ABC):
         self.req_to_blocks: defaultdict[str, list[KVCacheBlock]] = defaultdict(
             untracked_list
         )
+
+        self._q36_die_stripe = 0
+        _q36_specs = list(kv_cache_group.kv_cache_specs.values())
+        if envs.VLLM_Q36_ATTN_DIE_LOCAL_KV and any(hasattr(sp, "num_kv_heads") for sp in _q36_specs):
+            from vllm.q36.attention_kv.die_local import stripe_blocks
+
+            self._q36_die_stripe = stripe_blocks(max(sp.page_size_bytes for sp in _q36_specs))
 
         # {req_id: The number of cached blocks for this given request}
         # This is used to track the number of cached blocks for each request.
@@ -532,7 +539,16 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return null_blocks + cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+
+            if self._q36_die_stripe:
+                from vllm.q36.attention_kv.die_local import get_new_blocks_striped
+
+                new_blocks = get_new_blocks_striped(
+                    self.block_pool, num_new_blocks, len(req_blocks), self._q36_die_stripe
+                )
+            else:
+                new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -869,7 +885,6 @@ class SingleTypeKVCacheManager(ABC):
     def new_step_starts(self) -> None:
         return None
 
-
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
@@ -1011,7 +1026,6 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             block_size=self.block_size,
         )
 
-
 class RSWAManager(FullAttentionManager):
     """KV cache manager for Reference Sliding Window Attention (R-SWA).
 
@@ -1061,7 +1075,6 @@ class RSWAManager(FullAttentionManager):
         )
         last_gap_block = window_start // bs  # exclusive upper bound
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
-
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
@@ -1342,7 +1355,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
-
 class DFlashSlidingWindowManager(SlidingWindowManager):
     """Regular-attention sliding-window drafter KV read only near the end.
 
@@ -1548,7 +1560,6 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
                 mask[j - start_block] = True
         return mask
 
-
 class CircularBufferManager(SingleTypeKVCacheManager):
     """Claims the ring's single block per request; prefix caching disabled.
 
@@ -1673,7 +1684,6 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         return 0
-
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
@@ -1842,7 +1852,6 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         ) * self.attention_chunk_size
         return num_skipped_tokens
 
-
 class MambaManager(SingleTypeKVCacheManager):
     """KV cache manager for Mamba / linear-attention recurrent state blocks.
 
@@ -1959,6 +1968,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        self._q36_ladder = 0
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -1981,6 +1991,29 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+
+            self._q36_no_fallback_tip = bool(
+                self.enable_caching and envs.VLLM_Q36_GDN_NO_FALLBACK_TIP
+            )
+            if self.enable_caching and envs.VLLM_Q36_GDN_CKPT_LADDER:
+                self._q36_ladder = int(envs.VLLM_Q36_GDN_CKPT_LADDER)
+            if self.enable_caching and (
+                envs.VLLM_Q36_GDN_CKPT_RESERVE or envs.VLLM_Q36_GDN_CKPT_HOST_RESERVE
+            ):
+
+                frac = (
+                    envs.VLLM_Q36_GDN_CKPT_HOST_RESERVE
+                    if self._q36_host_tier_pool()
+                    else envs.VLLM_Q36_GDN_CKPT_RESERVE
+                )
+                if frac:
+                    block_pool.q36_reserve_states(self.kv_cache_group_id, float(frac))
+            self._q36_nodes: dict[BlockHash, list[Any]] = {}
+            self._q36_counts = dict.fromkeys(
+                ("turns", "rungs", "dropped", "dropped_decode", "forks", "roots"), 0
+            )
+            self._q36_logged_at = 0.0
+            self._q36_last = dict(self._q36_counts)
 
     def add_local_computed_blocks(
         self,
@@ -2697,6 +2730,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 )
                 self._record_tip(request.request_id, blocks[idx])
         if self.enable_caching:
+            if self._q36_ladder:
+                self._q36_ladder_supersede(request)
+                return
             self._deprioritize_superseded_state(request)
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
@@ -2746,15 +2782,20 @@ class MambaManager(SingleTypeKVCacheManager):
             tips.pop(hit_hash)
             tips[tip_hash] = None
         else:
-            tips[hit_hash] = _FALLBACK_TIP
-            tips[tip_hash] = hit_hash
-            if (
-                prev is not None
-                and tips.pop(prev, None) is not None
-                and (stale := pool.get_cached_block(prev, gids))
-            ):
-                pool.deprioritize_blocks(stale)
-
+            if getattr(self, "_q36_no_fallback_tip", False):
+                tips.pop(hit_hash, None)
+                tips[tip_hash] = None
+                if stale := pool.get_cached_block(hit_hash, gids):
+                    pool.deprioritize_blocks(stale)
+            else:
+                tips[hit_hash] = _FALLBACK_TIP
+                tips[tip_hash] = hit_hash
+                if (
+                    prev is not None
+                    and tips.pop(prev, None) is not None
+                    and (stale := pool.get_cached_block(prev, gids))
+                ):
+                    pool.deprioritize_blocks(stale)
         if len(tips) > pool.num_gpu_blocks:
             self._tips = {
                 h: v
@@ -2762,11 +2803,127 @@ class MambaManager(SingleTypeKVCacheManager):
                 if pool.get_cached_block(h, gids) is not None
             }
 
+    _Q36_TIP, _Q36_FALLBACK, _Q36_RUNG = 0, 1, 2
+
+    @staticmethod
+    def _q36_host_tier_pool() -> bool:
+
+        import sys
+
+        f = sys._getframe(1)
+        while f is not None:
+            if f.f_code.co_filename.endswith(
+                ("simple_kv_offload/manager.py", "simple_kv_offload\\manager.py")
+            ):
+                return True
+            f = f.f_back
+        return False
+
+    def _q36_ladder_supersede(self, request: Request) -> None:
+
+        hit_hash = self._req_hit.pop(request.request_id, None)
+        tip = self._req_tip.pop(request.request_id, None)
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return
+
+        pool = self.block_pool
+        gids = [self.kv_cache_group_id]
+        nodes = self._q36_nodes
+        counts = self._q36_counts
+        TIP, FALLBACK, RUNG = self._Q36_TIP, self._Q36_FALLBACK, self._Q36_RUNG
+
+        align = self.cache_hit_alignment_tokens
+        j_idx = (
+            request.shared_prefix_boundary // align * align // pool.hash_block_size - 1
+        )
+        junction_hash = (
+            request.block_hashes[j_idx]
+            if 0 <= j_idx < len(request.block_hashes)
+            else None
+        )
+        if junction_hash is not None:
+            nodes.pop(junction_hash, None)
+
+        tip_hash = tip[1] if tip is not None else None
+        if tip_hash is None or tip_hash in (hit_hash, junction_hash):
+            return
+        counts["turns"] += 1
+        tip_node = [tip[0], None, TIP, tip[0] > request.num_prompt_tokens]
+        hit = nodes.get(hit_hash) if hit_hash is not None else None
+        if hit is None:
+            counts["roots"] += 1
+            nodes[tip_hash] = tip_node
+        elif hit[2] == FALLBACK:
+
+            counts["forks"] += 1
+            nodes.pop(hit_hash)
+            nodes[tip_hash] = tip_node
+        else:
+
+            prev_hash = hit[1]
+            hit[2] = FALLBACK
+            tip_node[1] = hit_hash
+            nodes[tip_hash] = tip_node
+            prev = nodes.get(prev_hash) if prev_hash is not None else None
+            if prev is not None and prev[2] == FALLBACK:
+                below_hash = prev[1]
+                below = nodes.get(below_hash) if below_hash is not None else None
+                floor = below[0] if below is not None else 0
+                if not prev[3] and prev[0] - floor >= self._q36_ladder:
+                    prev[2] = RUNG
+                    counts["rungs"] += 1
+                else:
+                    counts["dropped_decode" if prev[3] else "dropped"] += 1
+                    nodes.pop(prev_hash)
+                    hit[1] = below_hash if below is not None else None
+                    if stale := pool.get_cached_block(prev_hash, gids):
+                        pool.deprioritize_blocks(stale)
+
+        if len(nodes) > pool.num_gpu_blocks:
+            self._q36_nodes = {
+                h: v
+                for h, v in nodes.items()
+                if pool.get_cached_block(h, gids) is not None
+            }
+        self._q36_maybe_log()
+
+    def _q36_maybe_log(self) -> None:
+        import time
+
+        now = time.monotonic()
+        if now - self._q36_logged_at < 30.0:
+            return
+
+        owner = MambaManager._q36_log_owner
+        if not owner:
+            owner.append(id(self))
+        if self._q36_logged_at and owner[0] == id(self):
+            d = {k: v - self._q36_last[k] for k, v in self._q36_counts.items()}
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info(
+                "q36 GDN state ladder (spacing %d), last %.0f s: %d turns, %d superseded "
+                "states kept as rungs, %d deprioritized (%d prompt-tail within spacing, "
+                "%d decode), %d forks, %d new chains; %d states tracked",
+                self._q36_ladder, now - self._q36_logged_at, d["turns"], d["rungs"],
+                d["dropped"] + d["dropped_decode"], d["dropped"], d["dropped_decode"],
+                d["forks"], d["roots"], len(self._q36_nodes),
+            )
+        self._q36_last = dict(self._q36_counts)
+        self._q36_logged_at = now
+
+    _q36_log_owner: ClassVar[list[int]] = []
+
     def reset_prefix_cache(self) -> None:
         if self.prefix_caching:
             self._tips.clear()
             self._req_hit.clear()
             self._req_tip.clear()
+            self._q36_nodes.clear()
 
     def new_step_starts(self) -> None:
         self.cached_blocks_this_step.clear()
@@ -2834,7 +2991,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_tokens,
             )
         return partial_hash
-
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
     """Manager for cross-attention KV cache in encoder-decoder models."""
@@ -2906,7 +3062,6 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         # Return empty blocks to indicate no cache hits
         raise NotImplementedError("CrossAttentionManager does not support caching")
 
-
 class SinkFullAttentionManager(FullAttentionManager):
     @dataclass(frozen=True, kw_only=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
@@ -2917,7 +3072,6 @@ class SinkFullAttentionManager(FullAttentionManager):
         assert isinstance(self.manager_config.params, SinkFullAttentionManager.Params)
         sink_len = self.manager_config.params.sink_len
         assert sink_len > 0 and sink_len % self.block_size == 0
-
 
 class HiSparseSourceManager(FullAttentionManager):
     """Host-tier manager with a private pool; publishes hashes once durable.
@@ -3078,7 +3232,6 @@ class HiSparseSourceManager(FullAttentionManager):
         self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
 
-
 class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
     """Base for ephemeral groups whose host source owns prefix caching."""
 
@@ -3113,7 +3266,6 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         return tuple([] for _ in kv_cache_group_ids), 0
-
 
 class HiSparseHotManager(_HiSparseAuxiliaryManager):
     """Allocate a hot region only after a request acquires CPU-only history."""
@@ -3239,7 +3391,6 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         self.hot_required.discard(request_id)
         assert request_id not in self.preallocated
         return super().pop_blocks_for_free(request_id)
-
 
 class HiSparseResidentManager(_HiSparseAuxiliaryManager):
     """Track GPU-resident pages for otherwise host-backed KV."""
@@ -3418,7 +3569,6 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
             for block_idx, block in enumerate(blocks, start)
         ]
 
-
 # Most specific first: sink managers subclass full attention.
 _MANAGER_KINDS: list[tuple[type[SingleTypeKVCacheManager], KVCacheSpecKind]] = [
     (SinkFullAttentionManager, KVCacheSpecKind.SINK_FULL_ATTENTION),
@@ -3432,7 +3582,6 @@ _MLA_KINDS = {
     KVCacheSpecKind.FULL_ATTENTION: KVCacheSpecKind.MLA_ATTENTION,
     KVCacheSpecKind.SLIDING_WINDOW: KVCacheSpecKind.SLIDING_WINDOW_MLA,
 }
-
 
 def get_kv_cache_kind(
     manager_config: ManagerConfig, specs: Iterable[KVCacheSpec]
@@ -3448,7 +3597,6 @@ def get_kv_cache_kind(
     if specs and all(isinstance(spec, MLAAttentionSpec) for spec in specs):
         return _MLA_KINDS.get(kind, kind)
     return kind
-
 
 def create_single_type_manager(
     kv_cache_group: KVCacheGroup,

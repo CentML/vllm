@@ -235,6 +235,7 @@ impl ChatRequestProcessor {
         })
         .await
         .map_err(|e| Error::ChatTemplate(format!("render task join error: {e}")))??;
+        vllm_engine_core_client::ttft_trace::mark(&request.request_id, "t1_jinja", 0);
         let chat_template_kwargs = std::mem::take(&mut rendered.effective_template_kwargs);
         // Taken before media placeholders are expanded, like Python.
         let prompt_text =
@@ -358,9 +359,15 @@ impl ChatRequestProcessor {
         // apply the output grammar to the request, if any. The processors of
         // one request build the same grammar, so the first one's is applied.
         let prompt_token_ids = text_processor.tokenize_in_place(&mut text_request)?;
+        let n_prompt_tokens = prompt_token_ids.len();
         for output_processor in &mut output_processors {
             output_processor.initialize(prompt_token_ids)?;
         }
+        vllm_engine_core_client::ttft_trace::mark(
+            &text_request.request_id,
+            "t2_tok",
+            n_prompt_tokens,
+        );
         let grammar = output_processors[0].build_output_grammar()?;
         // Output grammars are xgrammar structural tags. With another backend the
         // request keeps its own constraint and parsing runs unconstrained.

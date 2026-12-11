@@ -34,7 +34,6 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
-
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
     one or more cached blocks of the pool.
@@ -103,7 +102,6 @@ class BlockHashToBlockMap:
         self._cache.clear()
         self._dup_ids.clear()
 
-
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
@@ -171,6 +169,15 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+        self._q36_rsv_cap = 0
+        self._q36_rsv: dict[int, KVCacheBlock] = {}
+        self._q36_rsv_groups: set[int] = set()
+        self._q36_rsv_floor = 0
+        self._q36_rsv_counts = dict.fromkeys(
+            ("held", "hits", "trimmed", "floor", "demand", "deprioritized"), 0
+        )
+        self._q36_rsv_logged = 0.0
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -685,7 +692,14 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        if self._q36_rsv_cap and num_blocks > self.free_block_queue.num_free_blocks:
+            self._q36_rsv_spill(
+                num_blocks - self.free_block_queue.num_free_blocks, "demand"
+            )
+
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self._q36_rsv_cap:
+            self._q36_rsv_refill()
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -748,9 +762,17 @@ class BlockPool:
         left unchanged.
         """
         moved: list[KVCacheBlock] = []
+        rsv = self._q36_rsv if self._q36_rsv_cap else None
         for block in blocks:
             if block.ref_cnt == 0 and block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
+                moved.append(block)
+            elif (
+                rsv is not None
+                and block.ref_cnt == 0
+                and rsv.pop(block.block_id, None) is not None
+            ):
+                self._q36_rsv_counts["deprioritized"] += 1
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
 
@@ -786,16 +808,22 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        rsv = self._q36_rsv if self._q36_rsv_cap else None
         for block in blocks:
             if block.is_null:
                 continue
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
             if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
+                if rsv is None or rsv.pop(block.block_id, None) is None:
+                    self.free_block_queue.remove(block)
+                else:
+                    self._q36_rsv_counts["hits"] += 1
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
+        if rsv is not None:
+            self._q36_rsv_refill()
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
@@ -818,6 +846,8 @@ class BlockPool:
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
+        to_reserve: list[KVCacheBlock] = []
+        rsv_groups = self._q36_rsv_groups if self._q36_rsv_cap else None
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
@@ -833,6 +863,11 @@ class BlockPool:
                     # LIFO reuse of non-cached blocks for better GPU locality,
                     # and of cached ones when asked to evict them first.
                     blocks_to_evict_first.append(block)
+                elif (
+                    rsv_groups is not None
+                    and get_group_id(block.block_hash) in rsv_groups
+                ):
+                    to_reserve.append(block)
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
@@ -841,6 +876,8 @@ class BlockPool:
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+        if to_reserve:
+            self._q36_rsv_hold(to_reserve)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks, evict_first=evict_first)
 
@@ -863,6 +900,9 @@ class BlockPool:
             )
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
+            if self._q36_rsv_cap and self._q36_rsv.pop(block_id, None) is not None:
+
+                self.free_block_queue.prepend_n([block])
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -882,6 +922,11 @@ class BlockPool:
                 num_used_blocks - 1,
             )
             return False
+
+        if self._q36_rsv:
+            held = list(self._q36_rsv.values())
+            self._q36_rsv.clear()
+            self.free_block_queue.append_n(held)
 
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
@@ -914,7 +959,78 @@ class BlockPool:
             The number of free blocks.
 
         """
+        if self._q36_rsv_cap:
+            return self.free_block_queue.num_free_blocks + len(self._q36_rsv)
         return self.free_block_queue.num_free_blocks
+
+    def q36_reserve_states(self, group_id: int, fraction: float) -> None:
+
+        if fraction <= 0:
+            return
+        self._q36_rsv_groups.add(group_id)
+        self._q36_rsv_cap = max(1, int(fraction * self.num_gpu_blocks))
+
+        self._q36_rsv_floor = min(1024, self.num_gpu_blocks // 8)
+        logger.info(
+            "q36 GDN state reserve: groups %s, up to %d of %d blocks (queue floor %d)",
+            sorted(self._q36_rsv_groups),
+            self._q36_rsv_cap,
+            self.num_gpu_blocks,
+            self._q36_rsv_floor,
+        )
+
+    def _q36_rsv_hold(self, blocks: list[KVCacheBlock]) -> None:
+        rsv = self._q36_rsv
+        for block in blocks:
+            rsv[block.block_id] = block
+        self._q36_rsv_counts["held"] += len(blocks)
+        over = len(rsv) - self._q36_rsv_cap
+        if over > 0:
+            self._q36_rsv_spill(over, "trimmed")
+        self._q36_rsv_refill()
+
+    def _q36_rsv_refill(self) -> None:
+        need = self._q36_rsv_floor - self.free_block_queue.num_free_blocks
+        if need > 0 and self._q36_rsv:
+            self._q36_rsv_spill(need, "floor")
+        self._q36_rsv_maybe_log()
+
+    def _q36_rsv_spill(self, n: int, why: str) -> None:
+
+        rsv = self._q36_rsv
+        n = min(n, len(rsv))
+        if n <= 0:
+            return
+        it = iter(rsv)
+        ids = [next(it) for _ in range(n)]
+        out = [rsv.pop(i) for i in ids]
+        self._q36_rsv_counts[why] += n
+        q = self.free_block_queue
+        if why != "floor":
+            q.append_n(out)
+            return
+        q.insert_before_cached(out)
+        q._cached_head = out[0]
+
+    def _q36_rsv_maybe_log(self) -> None:
+        import time
+
+        now = time.monotonic()
+        if now - self._q36_rsv_logged < 30.0:
+            return
+        if self._q36_rsv_logged:
+            c = self._q36_rsv_counts
+            logger.info(
+                "q36 GDN state reserve, last %.0f s: %d states held, %d hit, %d out "
+                "over the cap, %d out for the queue floor, %d evicted on demand, "
+                "%d superseded; %d reserved of %d, queue %d free",
+                now - self._q36_rsv_logged, c["held"], c["hits"], c["trimmed"],
+                c["floor"], c["demand"], c["deprioritized"], len(self._q36_rsv),
+                self._q36_rsv_cap, self.free_block_queue.num_free_blocks,
+            )
+            for k in c:
+                c[k] = 0
+        self._q36_rsv_logged = now
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

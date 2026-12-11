@@ -39,9 +39,11 @@ from vllm.sequence import IntermediateTensors
 
 from .model import Qwen3_5DecoderLayer, Qwen3_5Model, Qwen3_5RMSNorm
 
-
 class Qwen3_5MultiTokenPredictor(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper
+
+    q36_prune = None
+    _q36_ds = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -113,21 +115,92 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_input_ids(input_ids)
-        assert hidden_states.shape[-1] == inputs_embeds.shape[-1]
-        hidden_states = fused_pre_fc_norms(
-            inputs_embeds,
-            hidden_states,
-            self.pre_fc_norm_embedding.weight,
-            self.pre_fc_norm_hidden.weight,
-            self.pre_fc_norm_embedding.variance_epsilon,
-        )
+
+        if self._q36_ds is None:
+            from vllm.q36.decode_step import mtp_prep as _q36_mp
+            from vllm.q36.flags_decode_step import MTP_FC_SKINNY, MTP_PREP_FUSED
+
+            self._q36_ds = bool(MTP_PREP_FUSED) and _q36_mp.usable(self.embed_tokens)
+            from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+            if _q36_tp4_rt.moe_enabled() and not torch.cuda.is_current_stream_capturing():
+                _q36_tp4_rt.replicate_mtp_fc(self.fc)
+            elif MTP_FC_SKINNY:
+                from vllm.q36.moe_gemm import ops as _q36_mops
+                from vllm.q36.moe_gemm.install import _install_bf16_skinny
+
+                if _q36_mops.ensure():
+                    _install_bf16_skinny(self.fc)
+        if inputs_embeds is None and self._q36_ds and input_ids.dim() == 1:
+            from vllm.q36.decode_step.mtp_prep import embed_pre_fc_norms
+            _emb_w = getattr(self.embed_tokens, "_q36_replicated_weight", None)
+            if _emb_w is None:
+                _emb_w = self.embed_tokens.weight
+            hidden_states = embed_pre_fc_norms(
+                input_ids,
+                _emb_w,
+                hidden_states,
+                self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
+                self.pre_fc_norm_embedding.variance_epsilon,
+            )
+        else:
+
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_input_ids(input_ids)
+            assert hidden_states.shape[-1] == inputs_embeds.shape[-1]
+            hidden_states = fused_pre_fc_norms(
+                inputs_embeds,
+                hidden_states,
+                self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
+                self.pre_fc_norm_embedding.variance_epsilon,
+            )
         hidden_states = self.fc(hidden_states)
         residual = None
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self.layers[current_step_idx]
+
+        num_rows = hidden_states.shape[0]
+        q36_rows = self.q36_prune.rows(mtp_layer, num_rows) if self.q36_prune is not None else None
+        if q36_rows is not None:
+            hidden_states, residual = mtp_layer(
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=residual,
+                q36_rows=q36_rows,
+            )
+            if mtp_layer.mlp_output_is_partial:
+                from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+                if _q36_tp4_rt.comm_enabled():
+                    from vllm.q36.tp4 import norm as _q36_tp4_norm
+
+                    _tp4_res = _q36_tp4_norm.norm_plain_tp4(self.norm, hidden_states, residual)
+                    if _tp4_res is not None:
+                        hidden_states, _ = _tp4_res
+                    else:
+                        hidden_states, _ = fused_allreduce_gemma_rms_norm(hidden_states, residual, self.norm)
+                else:
+                    hidden_states, _ = fused_allreduce_gemma_rms_norm(hidden_states, residual, self.norm)
+            else:
+
+                from vllm.q36.mtp_tail2.head import final_norm as _q36_final_norm
+
+                q36_y = _q36_final_norm(self.norm, hidden_states, residual)
+                if q36_y is not None:
+                    hidden_states = q36_y
+                else:
+                    hidden_states, _ = self.norm(hidden_states, residual)
+            if self.q36_prune.compact:
+                return hidden_states
+
+            dst, extra = self.q36_prune.scatter_rows(q36_rows, num_rows)
+            out = hidden_states.new_empty((num_rows + extra, hidden_states.shape[-1]))
+            out.index_copy_(0, dst, hidden_states)
+            return out[:num_rows] if extra else out
+
         if mtp_layer.use_attn_reduce_scatter_for_moe:
             assert hidden_states.shape[0] == positions.shape[-1]
             hidden_states = sequence_parallel_chunk(hidden_states)
@@ -139,13 +212,30 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         )
 
         if mtp_layer.mlp_output_is_partial:
-            # The MTP layer's MLP/MoE output is an un-reduced TP partial;
-            # fuse its all-reduce into the final norm.
-            hidden_states, _ = fused_allreduce_gemma_rms_norm(
-                hidden_states, residual, self.norm
-            )
+            from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+            if _q36_tp4_rt.comm_enabled():
+                from vllm.q36.tp4 import norm as _q36_tp4_norm
+
+                _tp4_res = _q36_tp4_norm.norm_plain_tp4(self.norm, hidden_states, residual)
+                if _tp4_res is not None:
+                    hidden_states, _ = _tp4_res
+                else:
+                    hidden_states, _ = fused_allreduce_gemma_rms_norm(hidden_states, residual, self.norm)
+            else:
+
+                hidden_states, _ = fused_allreduce_gemma_rms_norm(
+                    hidden_states, residual, self.norm
+                )
         else:
-            hidden_states, _ = self.norm(hidden_states, residual)
+
+            from vllm.q36.mtp_tail2.head import final_norm as _q36_final_norm
+
+            q36_y = _q36_final_norm(self.norm, hidden_states, residual)
+            if q36_y is not None:
+                hidden_states = q36_y
+            else:
+                hidden_states, _ = self.norm(hidden_states, residual)
         if mtp_layer.use_attn_reduce_scatter_for_moe:
             hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
             hidden_states = hidden_states[: positions.shape[-1]]
@@ -154,7 +244,6 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-
 
 class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
     packed_modules_mapping = {
@@ -270,7 +359,6 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
 
         loader = AutoWeightsLoader(self)
         return loader.load_weights(remap_weight_names(weights))
-
 
 class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):

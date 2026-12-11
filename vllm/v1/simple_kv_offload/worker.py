@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-
 class SimpleCPUOffloadWorker:
     """Worker-side handler for CPU offloading transfers."""
 
@@ -92,6 +91,8 @@ class SimpleCPUOffloadWorker:
         self._pending_store_event_indices: set[int] = set()
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
+
+        self._q36_engine = None
 
     def register_kv_caches(
         self,
@@ -191,6 +192,13 @@ class SimpleCPUOffloadWorker:
         else:
             self._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, self.device)
 
+            from vllm.q36.flags_load_path import LOAD_PATH
+
+            if LOAD_PATH and self.cpu_kv_caches is not None:
+                from vllm.q36.copy_engine import CopyEngine
+
+                self._q36_engine = CopyEngine(unique_gpu_caches, self.cpu_kv_caches, self.device)
+
     def _resolve_num_cpu_blocks(self, capacity_bytes: int, bytes_per_block: int) -> int:
         local_capacity = capacity_bytes // bytes_per_block
         requested = self._num_cpu_blocks_override
@@ -271,7 +279,15 @@ class SimpleCPUOffloadWorker:
         layer_bytes = [
             self.num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()
         ]
-        buf = alloc_host_buffer(sum(layer_bytes), self.cpu_hugepage_size)
+
+        from vllm.q36.flags_load_path import HOST_KV_NUMA
+
+        numa = HOST_KV_NUMA.get()
+        buf = alloc_host_buffer(
+            sum(layer_bytes),
+            self.cpu_hugepage_size,
+            **({"q36_numa": (numa, self.device)} if numa != "off" else {}),
+        )
 
         cpu_kv_caches = {}
         offset = 0
@@ -308,6 +324,8 @@ class SimpleCPUOffloadWorker:
         """
         if self._backend is not None:
             self._backend.shutdown()
+        if self._q36_engine is not None:
+            self._q36_engine.shutdown()
         self._flush_and_sync_all()
         for tensor in reversed(self._pinned_host_ranges):
             try:
@@ -333,6 +351,8 @@ class SimpleCPUOffloadWorker:
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
         # issued in wait_for_save().
         metadata = self._connector_metadata
+        if self._q36_engine is not None:
+            self._q36_engine.post()
         if metadata is not None and metadata.load_cpu_blocks:
             backend = self._backend
             assert backend is not None
@@ -412,6 +432,17 @@ class SimpleCPUOffloadWorker:
         self, kv_connector_metadata: SimpleCPUOffloadMetadata
     ) -> None:
         """Sync all in-flight transfers before preempted blocks are reused."""
+
+        eng = self._q36_engine
+        if eng is not None:
+            md = kv_connector_metadata
+            eng.step_start(
+                getattr(md, "q36_load_pre_cpu", ()),
+                getattr(md, "q36_load_pre_gpu", ()),
+                getattr(md, "q36_load_post_cpu", ()),
+                getattr(md, "q36_load_post_gpu", ()),
+            )
+
         if not kv_connector_metadata.need_flush:
             return
         self._flush_and_sync_all()

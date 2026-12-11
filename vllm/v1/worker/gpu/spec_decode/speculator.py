@@ -57,7 +57,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-
 def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
     """Whether the target replaces the drafter's input with its HC residual.
 
@@ -69,7 +68,6 @@ def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
 
     target_cls = get_model_cls(vllm_config.model_config)
     return hasattr(target_cls, "get_mtp_target_hidden_states")
-
 
 class BaseSpeculator(ABC):
     """Base class for V2 model runner speculators.
@@ -161,11 +159,13 @@ class BaseSpeculator(ABC):
             clear_layer_kv_caches(model.modules())
             remove_bytecode_hooks(model)
 
-
 class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+
+    q36_sampler = None
+    q36_draft_head = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -600,6 +600,8 @@ class DraftModelSpeculator(BaseSpeculator):
     def compute_draft_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
+        if self.q36_draft_head is not None:
+            return self.q36_draft_head(hidden_states)
         return self.model.compute_logits(hidden_states)
 
     def get_draft_top_tokens(
@@ -618,7 +620,25 @@ class DraftModelSpeculator(BaseSpeculator):
         draft_logits: DraftLogitsCache | None,
         spec_step_idx: int = 0,
         num_steps: int = 1,
+        q36_adv: dict | None = None,
     ) -> torch.Tensor:
+
+        if self.q36_sampler is not None:
+            if q36_adv is not None:
+                return self.q36_sampler.draft(
+                    self.compute_draft_logits(hidden_states, spec_step_idx),
+                    sample_src_positions,
+                    idx_mapping,
+                    draft_step,
+                    adv=q36_adv,
+                )
+            return self.q36_sampler.draft(
+                self.compute_draft_logits(hidden_states, spec_step_idx),
+                sample_src_positions,
+                idx_mapping,
+                draft_step,
+            )
+
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
@@ -725,6 +745,7 @@ class DraftModelSpeculator(BaseSpeculator):
         # [max_num_reqs]
         seeds: torch.Tensor,
         dummy_run: bool = False,
+        q36_skip_idx: bool = False,
     ) -> None:
         # Copy temperature, seeds, and idx mapping to the pre-allocated buffers.
         # NOTE(woosuk): For draft sampling, we only consider the temperature
@@ -732,15 +753,20 @@ class DraftModelSpeculator(BaseSpeculator):
         # for simplicity and performance.
         # While this may slightly degrade the acceptance rate, it does not
         # affect the output distribution after rejection sampling.
-        self.temperature.copy_(temperature)
-        self.seeds.copy_(seeds)
+
+        from vllm.q36.launch_graph.whole_step import early_copy
+
+        if not early_copy([(self.temperature, temperature), (self.seeds, seeds)]):
+            self.temperature.copy_(temperature)
+            self.seeds.copy_(seeds)
+
         # idx_mapping == -1 marks a row the drafter must not act on: sampling
         # skips it and compute_slot_mappings emits PAD. CUDA-graph padded rows
         # always get it; a dummy batch gets it for every row, since its arange
         # idx_mapping names request-state slots with stale block tables.
         if dummy_run:
             self.idx_mapping.fill_(-1)
-        else:
+        elif not q36_skip_idx:
             self.idx_mapping[:num_reqs].copy_(idx_mapping)
             self.idx_mapping[num_reqs:].fill_(-1)
 
@@ -801,10 +827,12 @@ class DraftModelSpeculator(BaseSpeculator):
             for group in groups:
                 group.update_draft_decode_metadata(attn_metadata)
 
-    def _map_kernel_block_tables(self) -> None:
+    def _map_kernel_block_tables(self, num_rows: int | None = None) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""
         for groups in self.attn_groups:
             for group in groups:
-                group.map_to_kernel_block_table(
-                    self.block_tables.input_block_tables[group.kv_cache_group_id]
-                )
+                block_table = self.block_tables.input_block_tables[group.kv_cache_group_id]
+
+                if num_rows is not None:
+                    block_table = block_table[:num_rows]
+                group.map_to_kernel_block_table(block_table)

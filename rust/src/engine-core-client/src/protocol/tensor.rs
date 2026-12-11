@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use bytemuck::{Pod, cast_slice};
 use bytes::Bytes;
 use enum_as_inner::EnumAsInner;
@@ -321,6 +322,27 @@ impl WireNdArray {
         };
         let bytes = self.data.as_raw_view()?;
         Some(bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect())
+    }
+
+    pub fn to_u32_cow(&self) -> Option<Cow<'_, [u32]>> {
+        if !matches!(self.dtype.scalar, TensorDtype::U32 | TensorDtype::I32) {
+            return None;
+        }
+        let bytes = self.data.as_raw_view()?;
+        let is_native_endian = match self.dtype.endianness {
+            Endianness::Native => true,
+            #[cfg(target_endian = "little")]
+            Endianness::Little => true,
+            #[cfg(target_endian = "big")]
+            Endianness::Big => true,
+            _ => false,
+        };
+        if is_native_endian
+            && let Ok(slice) = bytemuck::try_cast_slice::<u8, u32>(bytes)
+        {
+            return Some(Cow::Borrowed(slice));
+        }
+        self.to_u32_vec().map(Cow::Owned)
     }
 }
 

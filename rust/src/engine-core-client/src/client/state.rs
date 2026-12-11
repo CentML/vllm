@@ -41,6 +41,9 @@ struct TrackedRequest {
     lora: Option<LoraRequestState>,
     admission_stats_generation: Option<u64>,
     observer: Option<Box<dyn RequestObserver>>,
+    allow_early_verify: bool,
+    early_delivered_tokens: usize,
+    canonical_seen_tokens: usize,
 }
 
 /// Frontend-side view of one LoRA request's scheduling phase.
@@ -207,6 +210,9 @@ impl RequestRegistry {
                 lora,
                 admission_stats_generation,
                 observer: None,
+                allow_early_verify: true,
+                early_delivered_tokens: 0,
+                canonical_seen_tokens: 0,
             },
         );
 
@@ -218,6 +224,12 @@ impl RequestRegistry {
     pub fn observe(&mut self, request_id: &str, observer: Box<dyn RequestObserver>) {
         let tracked = (self.requests.get_mut(request_id)).expect("the request was just registered");
         tracked.observer = Some(observer);
+    }
+
+    pub fn set_allow_early_verify(&mut self, request_id: &str, allow: bool) {
+        if let Some(tracked) = self.requests.get_mut(request_id) {
+            tracked.allow_early_verify = allow;
+        }
     }
 
     fn choose_engine_for_request(&mut self, data_parallel_rank: Option<u32>) -> Result<EngineId> {
@@ -266,15 +278,102 @@ impl RequestRegistry {
     /// The send happens under the registry lock: the sender is stateful (see
     /// [`OutputSender::send`]) and owned by the registry entry, and sending on
     /// its unbounded channel never blocks.
+    pub fn send_early_token_batch(
+        &mut self,
+        engine_index: u32,
+        request_id: &str,
+        gen_offset: usize,
+        token_ids: Vec<u32>,
+        timestamp: f64,
+    ) -> bool {
+        let Some(tracked) = self.requests.get_mut(request_id) else {
+            return false;
+        };
+        if !tracked.allow_early_verify
+            || tracked.canonical_seen_tokens == 0
+            || gen_offset == 0
+            || token_ids.is_empty()
+        {
+            return false;
+        }
+        if gen_offset != tracked.early_delivered_tokens {
+            if gen_offset > tracked.early_delivered_tokens {
+                tracked.allow_early_verify = false;
+            }
+            return false;
+        }
+        tracked.early_delivered_tokens += token_ids.len();
+        let core_output = EngineCoreOutput {
+            request_id: request_id.to_owned(),
+            new_token_ids: token_ids,
+            ..EngineCoreOutput::default()
+        };
+        if let Some(observer) = tracked.observer.as_mut() {
+            observer.observe_output(&core_output);
+        }
+        tracked.sender.send(EngineCoreStreamOutput {
+            engine_index,
+            timestamp,
+            weight_version: None,
+            output: core_output,
+        });
+        true
+    }
+
     pub fn send_output(
         &mut self,
-        output: EngineCoreStreamOutput,
+        mut output: EngineCoreStreamOutput,
     ) -> Option<EngineCoreStreamOutput> {
         self.apply_lora_events(&output.output);
-        if let Some(observer) = (self.requests.get_mut(output.request_id.as_str()))
-            .and_then(|tracked| tracked.observer.as_mut())
+        if crate::ttft_trace::enabled()
+            && !output.output.new_token_ids.is_empty()
+            && self.requests.get(output.request_id.as_str()).is_some_and(|t| t.sender.is_first())
         {
-            observer.observe_output(&output.output);
+            crate::ttft_trace::mark(
+                &output.request_id,
+                "t8_zmq_recv",
+                output.output.new_token_ids.len(),
+            );
+        }
+        let mut skip_empty_canonical = false;
+        if let Some(tracked) = self.requests.get_mut(output.request_id.as_str()) {
+            let orig_len = output.output.new_token_ids.len();
+            if orig_len > 0 && tracked.early_delivered_tokens > tracked.canonical_seen_tokens {
+                let overlap =
+                    orig_len.min(tracked.early_delivered_tokens - tracked.canonical_seen_tokens);
+                output.output.new_token_ids.drain(..overlap);
+            }
+            tracked.canonical_seen_tokens += orig_len;
+            if tracked.early_delivered_tokens < tracked.canonical_seen_tokens {
+                tracked.early_delivered_tokens = tracked.canonical_seen_tokens;
+            }
+            skip_empty_canonical = orig_len > 0
+                && output.output.new_token_ids.is_empty()
+                && !output.finished()
+                && output.output.prefill_stats.is_none()
+                && output.output.new_logprobs.is_none()
+                && output.output.new_prompt_logprobs_tensors.is_none()
+                && output.output.new_sampling_mask.is_none()
+                && output.output.routed_experts.is_none()
+                && output.output.events.is_none()
+                && output.output.error.is_none()
+                && output.output.pooling_output.is_none()
+                && output.output.kv_transfer_params.is_none()
+                && output.output.ec_transfer_params.is_none()
+                && output.output.mm_cache_miss_hashes.is_none()
+                && output.output.spec_decode_metrics.is_none()
+                && output.output.prompt_token_id_logprobs.is_none()
+                && output.output.watermarking.is_none()
+                && output.output.aux_objects.is_none()
+                && output.output.num_nans_in_logits == 0;
+            if !skip_empty_canonical
+                && let Some(observer) = tracked.observer.as_mut()
+            {
+                observer.observe_output(&output.output);
+            }
+        }
+        if skip_empty_canonical {
+            return None;
         }
         if output.finished() {
             match self.remove(output.request_id.as_str()) {
@@ -1392,5 +1491,73 @@ mod tests {
         registry.unregister_many([call_id, 42, 9999]);
 
         assert!(!registry.contains(call_id));
+    }
+
+    #[test]
+    fn early_verify_deduplicates_against_canonical_zmq_and_handles_gap() {
+        let engines = vec![connected_engine(EngineId::from_engine_index(0))];
+        let mut registry = RequestRegistry::new(&engines);
+        let (_eid, mut rx) =
+            registry.register("req-early".to_string(), None, None, NonZeroU32::MIN).unwrap();
+
+        assert!(!registry.send_early_token_batch(0, "req-early", 0, vec![10], 1.0));
+
+        assert!(
+            registry
+                .send_output(stream_output(EngineCoreOutput {
+                    request_id: "req-early".to_string(),
+                    new_token_ids: vec![10],
+                    ..EngineCoreOutput::default()
+                }))
+                .is_none()
+        );
+        assert_eq!(ready_outputs(&mut rx), vec![(vec![10], None)]);
+
+        assert!(registry.send_early_token_batch(0, "req-early", 1, vec![11, 12], 1.1));
+        assert!(registry.send_early_token_batch(0, "req-early", 3, vec![13], 1.2));
+        assert_eq!(
+            ready_outputs(&mut rx),
+            vec![(vec![11, 12], None), (vec![13], None)]
+        );
+
+        assert!(
+            registry
+                .send_output(stream_output(EngineCoreOutput {
+                    request_id: "req-early".to_string(),
+                    new_token_ids: vec![11, 12, 13, 14],
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    ..EngineCoreOutput::default()
+                }))
+                .is_none()
+        );
+        assert_eq!(
+            ready_outputs(&mut rx),
+            vec![(vec![14], Some(EngineCoreFinishReason::Stop))]
+        );
+
+        let (_eid2, mut rx2) =
+            registry.register("req-gap".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        assert!(
+            registry
+                .send_output(stream_output(EngineCoreOutput {
+                    request_id: "req-gap".to_string(),
+                    new_token_ids: vec![1],
+                    ..EngineCoreOutput::default()
+                }))
+                .is_none()
+        );
+        assert_eq!(ready_outputs(&mut rx2), vec![(vec![1], None)]);
+        assert!(!registry.send_early_token_batch(0, "req-gap", 5, vec![50], 2.1));
+        assert!(!registry.send_early_token_batch(0, "req-gap", 1, vec![2], 2.2));
+        assert!(
+            registry
+                .send_output(stream_output(EngineCoreOutput {
+                    request_id: "req-gap".to_string(),
+                    new_token_ids: vec![2, 3],
+                    ..EngineCoreOutput::default()
+                }))
+                .is_none()
+        );
+        assert_eq!(ready_outputs(&mut rx2), vec![(vec![2, 3], None)]);
     }
 }

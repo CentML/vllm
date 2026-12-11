@@ -68,6 +68,7 @@ pub(crate) struct ClientInner {
     // probe) and track the same control-call epochs.
     /// Generation readiness probes, one in flight per engine at most.
     health_probes: HealthProbes,
+    early_wake: std::sync::OnceLock<crate::early_shm::EarlyWakeMap>,
 }
 
 impl ClientInner {
@@ -111,6 +112,7 @@ impl ClientInner {
             health_tx: watch::Sender::new(true),
             readiness: Arc::new(Readiness::new()),
             health_probes: HealthProbes::new(engines),
+            early_wake: std::sync::OnceLock::new(),
         }
     }
 
@@ -141,6 +143,7 @@ impl ClientInner {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
+        allow_early_verify: bool,
     ) -> Result<(EngineId, OutputReceiver)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
@@ -152,10 +155,42 @@ impl ClientInner {
             data_parallel_rank,
             stream_interval,
         )?;
+        if !allow_early_verify {
+            registry.set_allow_early_verify(&request_id, false);
+        }
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);
         }
         Ok(registered)
+    }
+
+    pub fn set_early_wake(&self, wake: crate::early_shm::EarlyWakeMap) {
+        if !wake.is_empty() {
+            let _ = self.early_wake.set(wake);
+        }
+    }
+
+    #[inline]
+    pub fn signal_engine_wake(&self, engine_id: &EngineId) {
+        if let Some(wake) = self.early_wake.get() {
+            wake.signal_wake(engine_id);
+        }
+    }
+
+    pub fn send_early_token_batches(&self, batches: &mut Vec<crate::early_shm::EarlyTokenBatch>) {
+        let mut registry = self.request_reg.lock();
+        if registry.is_closed() {
+            return;
+        }
+        for batch in batches.drain(..) {
+            registry.send_early_token_batch(
+                batch.engine_index,
+                &batch.request_id,
+                batch.gen_offset,
+                batch.token_ids,
+                batch.timestamp,
+            );
+        }
     }
 
     /// Allocate the next utility `call_id` and register its waiting receiver.
@@ -432,8 +467,14 @@ impl ClientInner {
         mut payload: EngineCoreRequest,
         stream: EngineCoreOutputStream,
     ) -> Result<EngineCoreOutputStream> {
+        let trace_rid = if crate::ttft_trace::enabled() {
+            Some(payload.request_id.clone())
+        } else {
+            None
+        };
         let aux_frames = payload.extract_aux_frames(self.msgpack_zero_copy_threshold);
         let payload = Bytes::from(encode_msgpack(&payload)?);
+        self.signal_engine_wake(engine_id);
         let mut input_send = self.input_send.clone();
         let engine_id = engine_id.clone();
 
@@ -449,6 +490,9 @@ impl ClientInner {
                     aux_frames,
                 )
                 .await?;
+                if let Some(rid) = trace_rid {
+                    crate::ttft_trace::mark(&rid, "t3_zmq_send", 0);
+                }
                 Ok(stream)
             })
             .await?
@@ -484,6 +528,7 @@ impl ClientInner {
         engine_id: &EngineId,
         request_ids: &[String],
     ) -> Result<()> {
+        self.signal_engine_wake(engine_id);
         self.send_to_engine(engine_id, EngineCoreRequestType::Abort, &request_ids).await
     }
 
