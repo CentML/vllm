@@ -373,13 +373,11 @@ if TYPE_CHECKING:
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
 
-
 def get_default_cache_root():
     return os.getenv(
         "XDG_CACHE_HOME",
         os.path.join(os.path.expanduser("~"), ".cache"),
     )
-
 
 def get_default_config_root():
     return os.getenv(
@@ -387,18 +385,15 @@ def get_default_config_root():
         os.path.join(os.path.expanduser("~"), ".config"),
     )
 
-
 def maybe_convert_int(value: str | None) -> int | None:
     if value is None:
         return None
     return int(value)
 
-
 def maybe_convert_bool(value: str | None) -> bool | None:
     if value is None:
         return None
     return bool(int(value))
-
 
 def maybe_convert_json_str_or_file(value: str | None) -> dict[str, Any] | None:
     if value is None:
@@ -408,22 +403,18 @@ def maybe_convert_json_str_or_file(value: str | None) -> dict[str, Any] | None:
             return json.load(f)
     return json.loads(value)
 
-
 def disable_compile_cache() -> bool:
     return bool(int(os.getenv("VLLM_DISABLE_COMPILE_CACHE", "0")))
-
 
 def use_aot_compile() -> bool:
     default_value = "0" if disable_compile_cache() else "1"
 
     return os.environ.get("VLLM_USE_AOT_COMPILE", default_value) == "1"
 
-
 def use_mega_aot_artifact():
     default_value = "1" if use_aot_compile() else "0"
 
     return os.environ.get("VLLM_USE_MEGA_AOT_ARTIFACT", default_value) == "1"
-
 
 def compile_on_one_rank() -> bool:
     from vllm.platforms import current_platform
@@ -435,7 +426,6 @@ def compile_on_one_rank() -> bool:
     if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
         return False
     return os.environ.get("VLLM_COMPILE_ON_ONE_RANK", "0") == "1"
-
 
 def env_with_choices(
     env_name: str,
@@ -480,7 +470,6 @@ def env_with_choices(
         return value
 
     return _get_validated_env
-
 
 def env_list_with_choices(
     env_name: str,
@@ -536,7 +525,6 @@ def env_list_with_choices(
 
     return _get_validated_env_list
 
-
 def env_set_with_choices(
     env_name: str,
     default: list[str],
@@ -552,7 +540,6 @@ def env_set_with_choices(
         return set(env_list_with_choices(env_name, default, choices, case_sensitive)())
 
     return _get_validated_env_set
-
 
 def get_vllm_port() -> int | None:
     """Get the port from VLLM_PORT environment variable.
@@ -583,14 +570,12 @@ def get_vllm_port() -> int | None:
             ) from None
         raise ValueError(f"VLLM_PORT '{port}' must be a valid integer") from err
 
-
 # The start-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
 # --8<-- [start:env-vars-definition]
 
 logger = logging.getLogger(__name__)
-
 
 def _resolve_rust_cli_path() -> str | None:
     """Resolve the vllm-rs binary path.
@@ -625,7 +610,6 @@ def _resolve_rust_cli_path() -> str | None:
             "Build with setuptools-rust or set the path explicitly."
         )
     return raw
-
 
 # Environment variables that were removed, mapped to a migration hint. Setting
 # one is an error rather than an "unknown variable" warning.
@@ -2520,9 +2504,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ).upper(),
 }
 
-
 # --8<-- [end:env-vars-definition]
 
+from vllm.q36.flags import env_getters as _q36_env_getters  # noqa: E402
+
+environment_variables.update(_q36_env_getters())
 
 def __getattr__(name: str):
     """Gets environment variables lazily.
@@ -2534,12 +2520,10 @@ def __getattr__(name: str):
         return environment_variables[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-
 def _is_envs_cache_enabled() -> bool:
     """Checked if __getattr__ is wrapped with functools.cache."""
     global __getattr__
     return hasattr(__getattr__, "cache_clear")
-
 
 def enable_envs_cache() -> None:
     """Enables caching of environment variables. This is useful for performance
@@ -2561,7 +2545,6 @@ def enable_envs_cache() -> None:
     for key in environment_variables:
         __getattr__(key)
 
-
 def disable_envs_cache() -> None:
     """Resets the environment variables cache. It could be used to isolate environments
     between unit tests.
@@ -2572,17 +2555,14 @@ def disable_envs_cache() -> None:
         assert hasattr(__getattr__, "__wrapped__")
         __getattr__ = __getattr__.__wrapped__
 
-
 def __dir__():
     return list(environment_variables.keys())
-
 
 def is_set(name: str):
     """Check if an environment variable is explicitly set."""
     if name in environment_variables:
         return name in os.environ
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 
 def compile_factors() -> dict[str, object]:
     """Return env vars used for torch.compile cache keys.

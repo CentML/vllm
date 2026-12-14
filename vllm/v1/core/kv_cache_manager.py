@@ -31,7 +31,6 @@ from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
-
 @dataclass
 class KVCacheBlocks:
     """The allocation result of KVCacheManager, work as the interface between
@@ -128,7 +127,6 @@ class KVCacheBlocks:
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
-
 class KVCacheManager:
     def __init__(
         self,
@@ -161,6 +159,13 @@ class KVCacheManager:
         # this comment because when the log stats is enabled there are still
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
+
+        from vllm.q36.flags_gdn_ckpt import CKPT_STORE as _Q36_CKPT_STORE
+
+        if _Q36_CKPT_STORE:
+            from vllm.q36.ckpt_store.hooks import carve_config
+
+            kv_cache_config = carve_config(kv_cache_config)
 
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
@@ -233,6 +238,11 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+        self.q36_ckpt_store = None
+        if _Q36_CKPT_STORE:
+            from vllm.q36.ckpt_store.hooks import attach_manager
+
+            self.q36_ckpt_store = attach_manager(self)
 
     @property
     def usage(self) -> float:
@@ -862,6 +872,51 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+
+    def get_steady_decode_upper_bound(
+        self, request: Request, base_computed: int
+    ) -> int | None:
+
+        if (
+            request.status != RequestStatus.RUNNING
+            or base_computed < request.num_prompt_tokens
+        ):
+            return None
+        mgrs = self.coordinator.single_type_managers
+        if not mgrs:
+            return None
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+        )
+
+        req_id = request.request_id
+        upper = self.max_model_len
+        for m in mgrs:
+            blocks = m.req_to_blocks.get(req_id)
+            if not blocks:
+                return None
+            bs = m.block_size
+            next_boundary = ((base_computed // bs) + 1) * bs
+            if isinstance(m, MambaManager):
+                if (
+                    m.dcp_world_size > 1
+                    or req_id in m._partial_hit_reqs
+                    or req_id in m._pending_prefill_checkpoints
+                ):
+                    return None
+                cap = (len(blocks) - m.num_speculative_blocks) * bs
+            elif isinstance(m, FullAttentionManager):
+                if m.dcp_world_size > 1 or req_id in m._partial_hit_reqs:
+                    return None
+                cap = len(blocks) * bs
+            else:
+                return None
+            if cap < upper:
+                upper = cap
+            if next_boundary < upper:
+                upper = next_boundary
+        return upper if upper > base_computed else None
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

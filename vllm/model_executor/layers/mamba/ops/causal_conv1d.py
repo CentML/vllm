@@ -4,14 +4,12 @@
 # Copyright (c) 2024, Tri Dao.
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 
-
 import numpy as np
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-
 
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
@@ -509,7 +507,6 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
         tl.store(o_ptrs, acc, mask=mask_1d)
 
-
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -574,6 +571,8 @@ def causal_conv1d_fn(
     x = x.to(conv_states.dtype)
     out = torch.empty_like(x)
     if metadata is not None:
+        if getattr(metadata, "r6f_conv_src", None) is not None:
+            metadata.r6f_fill_conv()
         nums_dict = metadata.nums_dict
         args = nums_dict
         batch_ptr = metadata.batch_ptr
@@ -764,7 +763,6 @@ def causal_conv1d_fn(
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return out.to(original_x_dtype)
-
 
 @triton.jit(
     do_not_specialize=["batch"],
@@ -1115,7 +1113,6 @@ def _causal_conv1d_update_kernel(
     if PDL_SUPPORTED:
         tl.extra.cuda.gdc_launch_dependents()
 
-
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1299,7 +1296,6 @@ def causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out.to(original_x_dtype)
-
 
 if current_platform.is_cpu():
     from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (

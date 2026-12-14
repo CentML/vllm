@@ -72,6 +72,44 @@ impl From<Runtime> for BackgroundShutdownRuntime {
     }
 }
 
+pub const ZMQ_SHARED_RUNTIME_ENV: &str = "VLLM_RS_ZMQ_SHARED_RUNTIME";
+
+pub(crate) enum ClientRuntime {
+
+    Owned(BackgroundShutdownRuntime),
+
+    Shared(tokio::runtime::Handle),
+}
+
+impl ClientRuntime {
+    pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
+        match self {
+            Self::Owned(runtime) => runtime.handle(),
+            Self::Shared(handle) => handle,
+        }
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle().spawn(future)
+    }
+}
+
+pub(crate) fn build_client_runtime() -> ClientRuntime {
+    let shared = matches!(
+        std::env::var(ZMQ_SHARED_RUNTIME_ENV).ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "True")
+    );
+    if shared && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tracing::info!("engine-core client tasks run on the caller's runtime ({ZMQ_SHARED_RUNTIME_ENV}=1)");
+        return ClientRuntime::Shared(handle);
+    }
+    ClientRuntime::Owned(build_zmq_runtime())
+}
+
 const ZMQ_WORKER_THREADS_ENV: &str = "VLLM_RS_ZMQ_WORKER_THREADS";
 /// The number of tasks running on the ZMQ runtime is fixed and expected to remain
 /// small, and multiple engines share the same ZMQ socket. Therefore, based on

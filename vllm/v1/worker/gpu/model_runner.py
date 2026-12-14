@@ -78,6 +78,14 @@ from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
 )
 from vllm.platforms import current_platform
+from vllm.q36.host_runtime import decode_prep as _q36_decode_prep
+from vllm.q36.host_runtime import sched_policy as _q36_sched
+from vllm.q36 import flags_mixed_graphs as _q36_fg
+from vllm.q36 import flags_attention_kv as _q36_fa
+from vllm.q36.flags_mtp_tail2 import mtp_tail2_flags as _q36_mtp_tail2_flags
+from vllm.q36.mixed_graphs import sizes as _q36_mg_sizes
+from vllm.q36.mixed_step import prep as _q36_mixed_prep
+from vllm.q36 import flags_w3_mixed_host as _q36_w3f
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -121,6 +129,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.buffer_utils import TokenTail as _q36_TokenTail
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -207,14 +216,60 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+_Q36_MIXED_GRAPH = bool(_q36_fg.MIXED_GRAPH_GDN)
+_Q36_DEFER_SAMPLER = bool(_q36_fg.MIXED_DEFER_SAMPLER)
+_Q36_COW_CACHE = bool(_q36_fg.MIXED_COW_CACHE)
+_Q36_K8V4_DUAL = _q36_fa.K8V4.get() == "dual"
 
+_Q36_HOST_TOKENS = bool(_q36_fg.MIXED_HOST_TOKENS) and bool(_q36_fg.MIXED_HOST_PENALTY)
+_Q36_HOST_TOKENS_MIN = int(_q36_fg.MIXED_HOST_TOKENS_MIN.get()) or 1024
+_Q36_HOST_DRAFT_STATS = bool(_q36_fg.MIXED_HOST_DRAFT_STATS)
+
+from vllm.q36 import flags_w3_verify_tail as _q36_vtf  # noqa: E402
+
+_Q36_VT_PRE = _q36_vtf.on("pre")
+
+def _q36_vt_launch_pre(runner: Any, input_batch: Any) -> Any:
+    from vllm.q36.verify_tail import launch_pre
+
+    return launch_pre(runner, input_batch)
+
+_Q36_W3_KF_EARLY = bool(_q36_w3f.KF_EARLY)
+_Q36_W3_FUSED_WRITES = bool(_q36_w3f.FUSED_WRITES)
+
+from vllm.q36 import flags_r6_prefill as _r6pf  # noqa: E402
+
+_R6_ZERO_RING = bool(_r6pf.R6_PREFILL_ZERO_RING)
+_R6_KF_EARLY = bool(_r6pf.R6_PREFILL_KF_EARLY)
+
+from vllm.q36 import flags_r6t_ttft as _r6t_ttft_flags  # noqa: E402
+from vllm.q36.host_runtime import late_sched as _r6t_late  # noqa: E402
+
+_R6T_ADMIT_FWD = bool(_r6t_ttft_flags.ADMIT_FWD)
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+
+    _q36_decode_longest = False
+    _q36_decode_prep_on = False
+    _r5_graph_prep_on = False
+    _r5_graph_prep = None
+    _q36_mixed_prep_on = False
+    _q36_mixed_prep = None
+
+    _q36_tok_src: dict[int, tuple[Any, int]] = {}
+    _q36_tok_refilled = False
+    _q36_tok_refills = 0
+    _q36_tok_tails = 0
+    _q36_tok_skipped = 0
+    _q36_w3_aw = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
+
+        _q36_mg_sizes.extend(vllm_config)
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
@@ -346,6 +401,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner: PoolingRunner | None = None
 
         self.step_timing = StepTimingCollector()
+
+        self._q36_decode_longest = _q36_sched.decode_order_longest()
+        self._q36_decode_prep_on = _q36_decode_prep.enabled()
+
+        from vllm.q36.flags_r5_steady import GRAPH_PREP as _r5_graph_prep_flag
+
+        self._r5_graph_prep_on = bool(_r5_graph_prep_flag)
+        self._r5_graph_prep = None
+        self._q36_decode_prep: _q36_decode_prep.FusedDecodePrep | None = None
+        self._q36_mixed_prep_on = _q36_mixed_prep.enabled()
+        self._q36_mixed_prep: _q36_mixed_prep.FusedMixedPrep | None = None
+        self._q36_tok_src = {}
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -389,6 +456,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
+
+        self.q36_ws = None
+        if envs.VLLM_Q36_GRAPH_AUDIT:
+            from vllm.q36.launch_graph import audit as q36_audit
+
+            q36_audit.maybe_install_from_env()
+        if envs.VLLM_Q36_WHOLE_STEP_GRAPH:
+            from vllm.q36.launch_graph.whole_step import WholeStepGraphs
+
+            self.q36_ws = WholeStepGraphs(self)
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -485,7 +562,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.speculator, DraftModelSpeculator)
             else None
         )
-        if self.parallel_config.enable_batch_sharded_sampling:
+        from vllm.q36.tp4 import runtime as _q36_tp4_rt
+
+        if self.parallel_config.enable_batch_sharded_sampling and not _q36_tp4_rt.sampler_enabled():
             if batch_sharded_sampling_enabled(self.vllm_config, self.model):
                 self.batch_sharder = BatchSharder(
                     max_num_reqs=self.max_num_reqs,
@@ -576,6 +655,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.structured_outputs_worker = StructuredOutputsWorker(
                 vocab_size=self.vocab_size, mask_stride=self.decode_query_len
             )
+
+            if self.speculator is not None:
+                from vllm.q36.mtp_sampler.integration import area_enabled, bind
+
+                if area_enabled():
+                    bind(self)
 
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)
@@ -1234,6 +1319,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # capture frees the static cuda graph buffer.
             lock_workspace()
 
+            q36_ws = getattr(self, "q36_ws", None)
+            if q36_ws is not None:
+                q36_ws.precapture()
+            if envs.VLLM_Q36_KERNEL_PRELOAD or envs.VLLM_Q36_LAZY_LOAD_MONITOR:
+                from vllm.q36.launch_graph import preload as q36_preload
+
+                q36_preload.startup(self)
+            if envs.VLLM_Q36_RESET_FAST_LAUNCH_GAP and not envs.VLLM_Q36_SERVING_WARMUP:
+                from vllm.q36.launch_graph import launch_gap as q36_launch_gap
+
+                q36_launch_gap.reset_fast_launch_gap(self.device)
+
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
         cuda_graph_size = start_free_gpu_memory - end_free_gpu_memory
@@ -1266,6 +1363,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        if _Q36_HOST_TOKENS:
+            self._q36_tok_src.pop(req_idx, None)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1317,14 +1416,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+
+            all_token_ids = new_req_data.prefill_token_ids
+            q36_tok_start = 0
+            if _Q36_HOST_TOKENS:
+                q36_tok_start = self._q36_token_tail_start(new_req_data)
+                if q36_tok_start:
+                    all_token_ids = _q36_TokenTail(new_req_data.prefill_token_ids, q36_tok_start)
+
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
-                all_token_ids=new_req_data.prefill_token_ids,
+                all_token_ids=all_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+
+            if _Q36_HOST_TOKENS:
+                if q36_tok_start:
+                    self._q36_tok_src[req_index] = (new_req_data.prefill_token_ids, q36_tok_start)
+                else:
+                    self._q36_tok_src.pop(req_index, None)
+
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
@@ -1362,10 +1476,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
         if scheduler_output.scheduled_new_reqs:
-            self.req_states.apply_staged_writes()
+
+            if _Q36_W3_FUSED_WRITES:
+                self._q36_w3_writes().stage_host()
+            else:
+                self.req_states.apply_staged_writes()
             self.model_state.apply_staged_writes()
             if self.sampler is not None:
-                self.sampler.apply_staged_writes()
+
+                if _Q36_DEFER_SAMPLER:
+                    self._q36_sampler_pending = True
+                else:
+                    self.sampler.apply_staged_writes()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         # Add new blocks and update num_computed_tokens for the existing requests.
@@ -1376,6 +1498,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+
+            if _Q36_HOST_TOKENS and self._q36_tok_src:
+                src = self._q36_tok_src.get(req_index)
+                if src is not None and num_computed_tokens < src[1]:
+                    self._q36_token_refill(req_index, num_computed_tokens)
+
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
@@ -1388,20 +1516,117 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             out=self.req_states.num_computed_prefill_tokens,
         )
 
+        if _Q36_HOST_TOKENS and self._q36_tok_refilled:
+            self._q36_tok_refilled = False
+            self.req_states.all_token_ids.apply_write()
+
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             assert self.kv_block_zeroer is not None
-            self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+
+            if _R6_ZERO_RING:
+                zr = getattr(self, "_r6_zero_ring", None)
+                if zr is None or zr.zeroer is not self.kv_block_zeroer:
+                    from vllm.q36.mixed_step.r6_prefill import ZeroRing
+
+                    zr = self._r6_zero_ring = ZeroRing(self.kv_block_zeroer)
+                zr.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            else:
+                self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
-        if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
+
+        _q36_cb = getattr(self.model_state, "_q36_cb", None)
+        if _q36_cb is not None and _q36_cb.flush(self, scheduler_output):
+            pass
+        elif scheduler_output.kv_cache_block_copies:
+
+            if _Q36_COW_CACHE:
+                from vllm.q36.mixed_graphs.blockcopy import copy_blocks
+
+                copy_blocks(
+                    self.kv_caches,
+                    self.kv_cache_config.num_blocks,
+                    scheduler_output.kv_cache_block_copies,
+                )
+            else:
+                copy_kv_cache_blocks_inplace(
+                    self.kv_caches,
+                    self.kv_cache_config.num_blocks,
+                    scheduler_output.kv_cache_block_copies,
+                )
+
+            if _Q36_K8V4_DUAL:
+                from vllm.q36.attention_kv.model_hooks import copy_side_pools
+
+                copy_side_pools(self.kv_cache_config.num_blocks, scheduler_output.kv_cache_block_copies)
+
+    def _q36_w3_writes(self) -> Any:
+        aw = self._q36_w3_aw
+
+        if aw is None or aw.bt is not self.block_tables or aw.rs is not self.req_states:
+            from vllm.q36.mixed_step.w3 import AdmissionWrites
+
+            aw = self._q36_w3_aw = AdmissionWrites(self)
+        return aw
+
+    def _q36_token_tail_ok(self) -> bool:
+
+        ok = getattr(self, "_q36_tok_ok", None)
+        if ok is None:
+
+            ok = not (
+                self.speculative_config is not None
+                and self.speculative_config.speculator_config.prefer_dense_token_history
             )
+            ok = ok and self.pooling_runner is None and self.pcp_manager is None
+            if self.speculator is not None:
+
+                from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+
+                ok = ok and type(self.speculator).on_requests_finished is BaseSpeculator.on_requests_finished
+            ok = ok and not isinstance(self.sampler, GPUWatermarkSampler)
+            self._q36_tok_ok = ok
+            logger.info("q36 mixed-host: prefill tokens staged from the prefix hit on: %s", ok)
+        return ok
+
+    def _q36_token_tail_start(self, new_req_data: Any) -> int:
+
+        sp = new_req_data.sampling_params
+        if sp is None or not self._q36_token_tail_ok():
+            return 0
+        if (
+            sp.repetition_penalty != 1.0
+            or sp.prompt_logprobs is not None
+            or getattr(sp, "thinking_token_budget", None) is not None
+            or new_req_data.mm_features
+        ):
+            return 0
+        start = (min(new_req_data.num_computed_tokens, new_req_data.prompt_len) // 64) * 64
+        if start < _Q36_HOST_TOKENS_MIN:
+            return 0
+        n = self._q36_tok_tails = self._q36_tok_tails + 1
+        self._q36_tok_skipped += start
+        if n & (n - 1) == 0:
+            logger.info("q36 mixed-host: %d admissions staged from the prefix hit (%d history tokens not staged; "
+                        "history type %s)", n, self._q36_tok_skipped, type(new_req_data.prefill_token_ids).__name__)
+        return start
+
+    def _q36_token_refill(self, req_index: int, num_computed_tokens: int) -> None:
+        toks, start = self._q36_tok_src[req_index]
+        lo = (max(num_computed_tokens, 0) // 64) * 64
+        self.req_states.all_token_ids.stage_write(req_index, lo, toks[lo:start])
+        if lo:
+            self._q36_tok_src[req_index] = (toks, lo)
+        else:
+            self._q36_tok_src.pop(req_index, None)
+        self._q36_tok_refilled = True
+        self._q36_tok_refills += 1
+        if self._q36_tok_refills <= 8:
+            logger.info("q36 mixed-host: history of row %d restaged from %d (computed tokens fell below %d)",
+                        req_index, lo, start)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -1425,6 +1650,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = sort_batch_req_ids(
             num_tokens_per_req, draft_tokens, self.decode_query_len
         )
+
+        if self._q36_decode_longest:
+            req_ids = _q36_sched.longest_first(
+                req_ids,
+                num_tokens_per_req,
+                draft_tokens,
+                self.decode_query_len,
+                kv_len_np=self.req_states.num_computed_tokens_np,
+                req_index=self.req_states.req_id_to_index,
+            )
+
+        elif envs.VLLM_Q36_ATTN_KV_LEN_ORDER:
+            from vllm.q36.attention_kv.kv_len_order import order_decodes_longest_first
+
+            _q36_idx = self.req_states.req_id_to_index
+            _q36_nct = self.req_states.num_computed_tokens_np
+            req_ids = order_decodes_longest_first(
+                req_ids,
+                num_tokens_per_req,
+                draft_tokens,
+                self.decode_query_len,
+                lambda r: int(_q36_nct[_q36_idx[r]]),
+            )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
         num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
@@ -1743,6 +1991,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
+
+        if getattr(self, "_q36_tp4_sampler", None) is not None:
+            from vllm.q36.mtp_sampler.integration import tp4_sample as _q36_tp4_sample
+
+            _q36_tp4_out = _q36_tp4_sample(self, hidden_states, input_batch, grammar_output)
+            if _q36_tp4_out is not None:
+                return _q36_tp4_out
         if self.batch_sharder is not None:
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
@@ -1761,7 +2016,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = hidden_states[input_batch.logits_indices]
+
+            q36_ws = getattr(self, "q36_ws", None)
+            if q36_ws is not None and q36_ws.capturing and q36_ws.direct_logits:
+                sample_hidden_states = hidden_states[: input_batch.logits_indices.shape[0]]
+            else:
+                sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
@@ -1826,6 +2086,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc: torch.Tensor | None = None,
         # Drafts received from the last PP rank (non-last ranks only).
         draft_tokens: torch.Tensor | None = None,
+
+        q36_idx32: torch.Tensor | None = None,
     ) -> None:
         # Update the number of computed tokens.
         output_bin_counts = None
@@ -1845,7 +2107,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.total_len.gpu,
             draft_tokens,
             self.req_states.draft_tokens,
+
+            output_bin_mask=getattr(self, "q36_output_bits", None),
         )
+
+        if (
+            q36_idx32 is not None
+            and getattr(self.model_state, "_q36_gdn", None) is not None
+            and getattr(self.model_state, "recoverssm", None) is None
+        ):
+            idx_mapping = q36_idx32
 
         self.model_state.postprocess_state(
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
@@ -1886,7 +2157,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # add_requests initializes RoPE positions from CPU metadata first.
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
                     self.encoder_cache.update_encoder_inputs(req_id, updates)
-            self.block_tables.apply_staged_writes()
+
+            if _Q36_W3_FUSED_WRITES and self._q36_w3_aw is not None:
+                self._q36_w3_aw.apply()
+            else:
+                self.block_tables.apply_staged_writes()
             if self.aux_output_connector is not None:
                 # Register this step before the GPU forward.
                 self.aux_output_connector.begin_step(
@@ -1906,6 +2181,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
         )
+
+        if (
+            (_Q36_W3_KF_EARLY or _R6_KF_EARLY)
+            and batch_req_state is not None
+            and batch_req_state.has_prefill
+        ):
+            from vllm.q36.mixed_step.w3 import kf_submit_early as _q36_kf_early
+
+            _q36_kf_early(self, batch_req_state)
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
             if not batch_req_state.decode_graph_eligible:
@@ -1955,16 +2239,63 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None
+        q36_prep = None
+
+        if not dummy_run and self._r5_graph_prep_on and batch_req_state is not None:
+            if self._r5_graph_prep is None:
+                from vllm.q36.host_runtime import graph_prep as _r5_gp
+
+                if _r5_gp.static_ok(self):
+                    self._r5_graph_prep = _r5_gp.GraphPrep(self)
+                else:
+                    self._r5_graph_prep_on = False
+            if self._r5_graph_prep is not None and self._r5_graph_prep.try_step(
+                self,
+                scheduler_output,
+                batch_req_state,
+                batch_desc,
+                make_cudagraph_stats(batch_desc, num_toks)
+                if self.observability_config.cudagraph_metrics
+                else None,
+            ):
+                return None
+
         if not dummy_run:
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
-            input_batch = self.prepare_inputs(
-                scheduler_output, batch_req_state, batch_desc, num_active_loras
-            )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+
+            if self._q36_decode_prep_on:
+                if self._q36_decode_prep is None:
+                    if not _q36_decode_prep.FusedDecodePrep.static_ok(self):
+                        self._q36_decode_prep_on = False
+                    else:
+                        self._q36_decode_prep = _q36_decode_prep.FusedDecodePrep(self)
+                if self._q36_decode_prep is not None:
+                    q36_prep = self._q36_decode_prep.prepare(
+                        self, scheduler_output, batch_req_state, batch_desc
+                    )
+
+            if q36_prep is None and self._q36_mixed_prep_on:
+                if self._q36_mixed_prep is None:
+                    if not _q36_mixed_prep.static_ok(self):
+                        self._q36_mixed_prep_on = False
+                    else:
+                        self._q36_mixed_prep = _q36_mixed_prep.FusedMixedPrep(self)
+                if self._q36_mixed_prep is not None:
+                    q36_prep = self._q36_mixed_prep.prepare(
+                        self, scheduler_output, batch_req_state, batch_desc
+                    )
+
+            if q36_prep is not None:
+                input_batch, block_tables, slot_mappings, _ = q36_prep
+            else:
+                input_batch = self.prepare_inputs(
+                    scheduler_output, batch_req_state, batch_desc, num_active_loras
+                )
+                block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2060,6 +2391,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_metadata = None
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
+
+        _q36_lean = False
+        if _Q36_MIXED_GRAPH:
+            from vllm.q36.mixed_graphs import gdn as _q36_mgg
+
+            _q36_mg = _q36_mgg.get()
+            if _q36_mg is not None:
+                _q36_mg.lean_md = None
+
         if batch_desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
             assert block_tables is not None and slot_mappings is not None
@@ -2087,6 +2427,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+
+            if (
+                _Q36_MIXED_GRAPH
+                and not dummy_run
+                and batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+            ):
+                from vllm.q36.mixed_graphs import gdn as _q36_mgg
+
+                _q36_mg = _q36_mgg.get()
+                _q36_lean = _q36_mg is not None and _q36_mg.plan(
+                    input_batch, self.model_state
+                )
+
             attn_metadata = self.model_state.prepare_attn(
                 input_batch,
                 batch_desc.cg_mode,
@@ -2140,7 +2493,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             "intermediate_tensors": None,
             # NOTE: Values returned by `prepare_inputs` will override the default
             # values above.
-            **self.model_state.prepare_inputs(input_batch, self.req_states),
+            **(
+                q36_prep[3]
+                if q36_prep is not None
+                else self.model_state.prepare_inputs(input_batch, self.req_states)
+            ),
         }
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
@@ -2167,10 +2524,52 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
 
+        q36_ws = getattr(self, "q36_ws", None)
+        if (
+            q36_ws is not None
+            and not dummy_run
+            and q36_ws.select(
+                input_batch,
+                batch_desc,
+                attn_metadata,
+                slot_mappings_by_layer,
+                dp_sync_state,
+                scheduler_output,
+                cudagraph_stats,
+                ec_connector_output,
+            )
+        ):
+            return None
+
+        if _Q36_MIXED_GRAPH and batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+            from vllm.q36.mixed_graphs import gdn as _q36_mgg
+
+            _q36_mg = _q36_mgg.get()
+            if _q36_mg is not None and _q36_lean:
+                _q36_mg.stage_lean(attn_metadata, input_batch)
+                _q36_mgg.set_variant(True)
+            elif _q36_mg is not None:
+                if dummy_run:
+
+                    _q36_mgg.set_variant(not _q36_mgg.dual())
+                    if not _q36_mgg.dual():
+                        _q36_mg.stage_noop()
+                elif _q36_mgg.FORCE_PREFIX and _q36_mgg.dual():
+                    _q36_mgg.set_variant(False)
+                elif _q36_mg.stage(attn_metadata, input_batch):
+                    _q36_mgg.set_variant(True)
+                elif _q36_mgg.dual():
+                    _q36_mgg.set_variant(False)
+                else:
+                    batch_desc = replace(batch_desc, cg_mode=CUDAGraphMode.NONE)
+
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+
+        if _R6T_ADMIT_FWD and not dummy_run:
+            _r6t_late.FWD_T = time.monotonic()
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2285,6 +2684,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncOutput | ModelRunnerOutput | None:
+
+        if getattr(self, "_q36_sampler_pending", False):
+            self._q36_sampler_pending = False
+            assert self.sampler is not None
+            self.sampler.apply_staged_writes()
+
+        q36_ws = getattr(self, "q36_ws", None)
+        if q36_ws is not None and q36_ws.pending is not None:
+            return q36_ws.run_pending(grammar_output)
+
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2333,9 +2742,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        q36_vt = _q36_vt_launch_pre(self, input_batch) if _Q36_VT_PRE else None
+
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if q36_vt is not None:
+            q36_vt.join()
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2376,9 +2789,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
-        num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
-        )
+        if q36_vt is not None and q36_vt.num_drafted is not None:
+            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+                q36_vt.num_drafted,
+                q36_vt.num_verified,
+            )
+        else:
+            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+                self._get_num_drafted_and_verified(input_batch)
+            )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2428,8 +2847,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
+            q36_idx32=q36_vt.idx32 if q36_vt is not None else None,
         )
 
+        q36_stored = False
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2460,9 +2881,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
                 )
-            if num_spec_tokens < self.num_speculative_steps:
-                draft_tokens[:, num_spec_tokens:] = -1
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+
+            if getattr(self.speculator, "_q36_dl_stored", False):
+                q36_stored = True
+                self.speculator._q36_dl_stored = False
+
+            elif _q36_mtp_tail2_flags()[1]:
+                from vllm.q36.mtp_tail2.kernels import store_drafts as _q36_store_drafts
+
+                q36_stored = _q36_store_drafts(
+                    self.req_states.draft_tokens, input_batch.idx_mapping, draft_tokens, num_spec_tokens
+                )
+            if not q36_stored:
+                if num_spec_tokens < self.num_speculative_steps:
+                    draft_tokens[:, num_spec_tokens:] = -1
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
@@ -2471,7 +2904,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+
+            if not (
+                self.speculator is not None
+                and q36_stored
+                and not input_batch.has_structured_output_reqs
+                and self.pp_handler is None
+            ):
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )
@@ -2498,6 +2938,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
+        if _Q36_HOST_DRAFT_STATS:
+            from vllm.q36.mixed_step.ops import drafted_and_verified
+
+            return drafted_and_verified(
+                self.req_states.draft_tokens,
+                input_batch.idx_mapping,
+                input_batch.cu_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
@@ -2644,7 +3093,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def pcp_manager_cls(self) -> type[pcp.PCPManager]:
         return pcp.PCPManager
 
-
 class ExecuteModelState(NamedTuple):
     input_batch: InputBatch
     attn_metadata: dict[str, Any] | None
@@ -2656,7 +3104,6 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
-
 
 class BatchReqState(NamedTuple):
     """CPU request state for a scheduled batch, in batch (sorted) order."""
@@ -2675,7 +3122,6 @@ class BatchReqState(NamedTuple):
     has_prefill: bool
     prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
     decode_graph_eligible: bool
-
 
 def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],

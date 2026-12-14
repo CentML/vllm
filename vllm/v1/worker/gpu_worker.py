@@ -1491,6 +1491,12 @@ class Worker(WorkerBase):
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
+    @torch.inference_mode()
+    def q36_tp4_steady_burst(self, spec: dict[str, Any]) -> Any:
+        from vllm.q36.tp4.steady_burst import worker_run_burst
+
+        return worker_run_burst(self, spec)
+
 
     @torch.inference_mode()
     @with_gpu_sync_check

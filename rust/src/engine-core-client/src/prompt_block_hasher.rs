@@ -77,7 +77,141 @@ pub(crate) struct PromptBlockHasher {
     block_size: usize,
     none_hash: Vec<u8>,
     num_lookahead_tokens: usize,
+
+    memo: HashMemoHandle,
+
+    fast: bool,
 }
+
+pub(crate) const FAST_BLOCK_HASH_ENV: &str = "VLLM_RS_FAST_BLOCK_HASH";
+
+fn fast_block_hash_enabled() -> bool {
+    matches!(
+        std::env::var(FAST_BLOCK_HASH_ENV).ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "True")
+    )
+}
+
+pub(crate) const PROMPT_HASH_MEMO_ENV: &str = "VLLM_RS_PROMPT_HASH_MEMO";
+
+fn prompt_hash_memo_capacity() -> usize {
+    std::env::var(PROMPT_HASH_MEMO_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct HashMemo {
+
+    generation_capacity: usize,
+    current: std::collections::HashMap<u64, Vec<MemoEntry>, IdentityBuildHasher>,
+    current_len: usize,
+    previous: std::collections::HashMap<u64, Vec<MemoEntry>, IdentityBuildHasher>,
+}
+
+#[derive(Debug)]
+struct MemoEntry {
+    parent: Box<[u8]>,
+
+    tokens: Box<[u32]>,
+    hash: Vec<u8>,
+}
+
+type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
+
+#[derive(Debug, Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 << 8) | u64::from(byte);
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+fn memo_fingerprint(parent: &[u8], tokens: &[u32]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline(always)]
+    fn mix(h: u64, word: u64) -> u64 {
+        (h.rotate_left(5) ^ word).wrapping_mul(K)
+    }
+    let mut lanes = [tokens.len() as u64, 1, 2, 3];
+    for chunk in parent.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        lanes[0] = mix(lanes[0], u64::from_le_bytes(word));
+    }
+    let mut octets = tokens.chunks_exact(8);
+    for t in &mut octets {
+        lanes[0] = mix(lanes[0], u64::from(t[0]) | (u64::from(t[1]) << 32));
+        lanes[1] = mix(lanes[1], u64::from(t[2]) | (u64::from(t[3]) << 32));
+        lanes[2] = mix(lanes[2], u64::from(t[4]) | (u64::from(t[5]) << 32));
+        lanes[3] = mix(lanes[3], u64::from(t[6]) | (u64::from(t[7]) << 32));
+    }
+    for &token in octets.remainder() {
+        lanes[0] = mix(lanes[0], u64::from(token));
+    }
+    let h = mix(mix(mix(lanes[0], lanes[1]), lanes[2]), lanes[3]);
+
+    let mut z = h;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+impl HashMemo {
+    fn new(capacity: usize) -> Self {
+        Self {
+            generation_capacity: capacity.div_ceil(2).max(1),
+            current: Default::default(),
+            current_len: 0,
+            previous: Default::default(),
+        }
+    }
+
+    fn get(&mut self, fingerprint: u64, parent: &[u8], tokens: &[u32]) -> Option<Vec<u8>> {
+        let matches = |entry: &MemoEntry| &*entry.parent == parent && &*entry.tokens == tokens;
+        if let Some(bucket) = self.current.get(&fingerprint)
+            && let Some(entry) = bucket.iter().find(|entry| matches(entry))
+        {
+            return Some(entry.hash.clone());
+        }
+        let bucket = self.previous.get_mut(&fingerprint)?;
+        let at = bucket.iter().position(matches)?;
+        let entry = bucket.swap_remove(at);
+        let hash = entry.hash.clone();
+        self.insert_entry(fingerprint, entry);
+        Some(hash)
+    }
+
+    fn insert_entry(&mut self, fingerprint: u64, entry: MemoEntry) {
+        if self.current_len >= self.generation_capacity {
+            self.previous = std::mem::take(&mut self.current);
+            self.current_len = 0;
+        }
+        self.current.entry(fingerprint).or_default().push(entry);
+        self.current_len += 1;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct HashMemoHandle(Option<std::sync::Arc<parking_lot::Mutex<HashMemo>>>);
+
+impl PartialEq for HashMemoHandle {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HashMemoHandle {}
 
 impl PromptBlockHasher {
     /// Return a hasher for the engine's config, or `None` when this frontend
@@ -100,7 +234,34 @@ impl PromptBlockHasher {
             block_size,
             none_hash,
             num_lookahead_tokens,
+            memo: HashMemoHandle::default(),
+            fast: false,
         })
+        .map(|hasher| {
+            hasher
+                .with_memo_capacity(prompt_hash_memo_capacity())
+                .with_fast_hash(fast_block_hash_enabled())
+        })
+    }
+
+    pub(crate) fn with_fast_hash(mut self, enabled: bool) -> Self {
+        self.fast = enabled;
+        self
+    }
+
+    fn sha256(&self, key: &[u8]) -> Vec<u8> {
+        if self.fast {
+            crate::sha256_hw::digest(key).to_vec()
+        } else {
+            Sha256::digest(key).to_vec()
+        }
+    }
+
+    pub(crate) fn with_memo_capacity(mut self, capacity: usize) -> Self {
+        self.memo = HashMemoHandle((capacity > 0).then(|| {
+            std::sync::Arc::new(parking_lot::Mutex::new(HashMemo::new(capacity)))
+        }));
+        self
     }
 
     /// Return the request's prompt block hashes, or `None` if the engine has to
@@ -148,32 +309,99 @@ impl PromptBlockHasher {
     ) -> Option<Vec<BlockHash>> {
         let lookahead = self.num_lookahead_tokens;
         let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
+        if let Some(memo) = &self.memo.0
+            && keys.lora.is_none()
+            && keys.cache_salt.is_none()
+        {
+            return self.hash_prompt_memo(memo, token_ids, keys, num_blocks);
+        }
         let mut key = Vec::new();
         let mut parent = self.none_hash.clone();
         (0..num_blocks)
             .map(|index| {
-                let start = index * self.block_size;
-                let end = start + self.block_size;
-                let mut extra_keys = keys.for_block(start);
-                // With lookahead, a block's extra keys become `(E, *tokens)`
-                // with the lookahead tokens after it.
-                if lookahead > 0 {
-                    let tokens = token_ids[end..end + lookahead].iter().map(|&t| ExtraKey::Int(t));
-                    extra_keys = ExtraKey::Tuple([extra_keys].into_iter().chain(tokens).collect());
-                }
-                key.clear();
-                match self.encoding {
-                    KeyEncoding::Pickle => {
-                        encode_pickle_key(&mut key, &parent, &token_ids[start..end], &extra_keys)?
-                    }
-                    KeyEncoding::Cbor => {
-                        encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
-                    }
-                }
-                parent = Sha256::digest(&key).to_vec();
+                parent = self.hash_block(&mut key, &parent, token_ids, index, keys)?;
                 Some(BlockHash(parent.clone()))
             })
             .collect()
+    }
+
+    fn hash_block(
+        &self,
+        key: &mut Vec<u8>,
+        parent: &[u8],
+        token_ids: &[u32],
+        index: usize,
+        keys: &RequestExtraKeys<'_>,
+    ) -> Option<Vec<u8>> {
+        let lookahead = self.num_lookahead_tokens;
+        let start = index * self.block_size;
+        let end = start + self.block_size;
+        let mut extra_keys = keys.for_block(start);
+
+        if lookahead > 0 {
+            let tokens = token_ids[end..end + lookahead].iter().map(|&t| ExtraKey::Int(t));
+            extra_keys = ExtraKey::Tuple([extra_keys].into_iter().chain(tokens).collect());
+        }
+        key.clear();
+        let block = &token_ids[start..end];
+        match self.encoding {
+            KeyEncoding::Pickle => encode_pickle_key(key, parent, block, &extra_keys, self.fast)?,
+            KeyEncoding::Cbor => encode_cbor_key(key, parent, block, &extra_keys, self.fast),
+        }
+        Some(self.sha256(key))
+    }
+
+    fn hash_prompt_memo(
+        &self,
+        memo: &parking_lot::Mutex<HashMemo>,
+        token_ids: &[u32],
+        keys: &RequestExtraKeys<'_>,
+        num_blocks: usize,
+    ) -> Option<Vec<BlockHash>> {
+        let lookahead = self.num_lookahead_tokens;
+        let window = |index: usize| {
+            let start = index * self.block_size;
+            &token_ids[start..start + self.block_size + lookahead]
+        };
+        let mut hashes: Vec<BlockHash> = Vec::with_capacity(num_blocks);
+        let mut parent = self.none_hash.clone();
+
+        {
+            let mut memo = memo.lock();
+            while hashes.len() < num_blocks {
+                let tokens = window(hashes.len());
+                let fingerprint = memo_fingerprint(&parent, tokens);
+                let Some(hash) = memo.get(fingerprint, &parent, tokens) else {
+                    break;
+                };
+                parent.clone_from(&hash);
+                hashes.push(BlockHash(hash));
+            }
+        }
+        let first_new = hashes.len();
+        let mut key = Vec::new();
+        let mut new_entries = Vec::with_capacity(num_blocks - first_new);
+        for index in first_new..num_blocks {
+            let hash = self.hash_block(&mut key, &parent, token_ids, index, keys)?;
+            let tokens = window(index);
+            new_entries.push((
+                memo_fingerprint(&parent, tokens),
+                MemoEntry {
+                    parent: parent.clone().into_boxed_slice(),
+                    tokens: tokens.into(),
+                    hash: hash.clone(),
+                },
+            ));
+            parent.clone_from(&hash);
+            hashes.push(BlockHash(hash));
+        }
+        if !new_entries.is_empty() {
+            let mut memo = memo.lock();
+            for (fingerprint, entry) in new_entries {
+                memo.insert_entry(fingerprint, entry);
+            }
+        }
+        Some(hashes)
     }
 }
 
@@ -206,6 +434,7 @@ fn encode_pickle_key(
     parent: &[u8],
     block: &[u32],
     extra_keys: &ExtraKey<'_>,
+    chunked: bool,
 ) -> Option<()> {
     // PROTO 5, then FRAME with the length of everything after it.
     out.extend_from_slice(&[0x80, 0x05, 0x95]);
@@ -217,7 +446,11 @@ fn encode_pickle_key(
     out.extend_from_slice(parent);
     out.push(MEMOIZE);
     write_pickle_tuple(out, block.len(), |out| {
-        block.iter().try_for_each(|&token| write_pickle_int(out, token))
+        if chunked {
+            write_pickle_ints_chunked(out, block)
+        } else {
+            block.iter().try_for_each(|&token| write_pickle_int(out, token))
+        }
     })?;
     write_pickle_value(out, extra_keys)?;
     // TUPLE3 for the key itself, then STOP.
@@ -274,6 +507,68 @@ fn write_pickle_int(out: &mut Vec<u8>, value: u32) -> Option<()> {
     Some(())
 }
 
+const CHUNK_TOKENS: usize = 64;
+
+fn write_pickle_ints_chunked(out: &mut Vec<u8>, tokens: &[u32]) -> Option<()> {
+    let mut buf = [0u8; CHUNK_TOKENS * 5];
+    for chunk in tokens.chunks(CHUNK_TOKENS) {
+        let mut n = 0;
+        for &token in chunk {
+            match token {
+                0..=0xff => {
+                    buf[n] = b'K';
+                    buf[n + 1] = token as u8;
+                    n += 2;
+                }
+                0x100..=0xffff => {
+                    buf[n] = b'M';
+                    buf[n + 1..n + 3].copy_from_slice(&(token as u16).to_le_bytes());
+                    n += 3;
+                }
+                0x1_0000..=0x7fff_ffff => {
+                    buf[n] = b'J';
+                    buf[n + 1..n + 5].copy_from_slice(&token.to_le_bytes());
+                    n += 5;
+                }
+                _ => return None,
+            }
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Some(())
+}
+
+fn write_cbor_ints_chunked(out: &mut Vec<u8>, tokens: &[u32]) {
+    let mut buf = [0u8; CHUNK_TOKENS * 5];
+    for chunk in tokens.chunks(CHUNK_TOKENS) {
+        let mut n = 0;
+        for &token in chunk {
+            match token {
+                0..=23 => {
+                    buf[n] = token as u8;
+                    n += 1;
+                }
+                24..=0xff => {
+                    buf[n] = 24;
+                    buf[n + 1] = token as u8;
+                    n += 2;
+                }
+                0x100..=0xffff => {
+                    buf[n] = 25;
+                    buf[n + 1..n + 3].copy_from_slice(&(token as u16).to_be_bytes());
+                    n += 3;
+                }
+                _ => {
+                    buf[n] = 26;
+                    buf[n + 1..n + 5].copy_from_slice(&token.to_be_bytes());
+                    n += 5;
+                }
+            }
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
 fn write_pickle_value(out: &mut Vec<u8>, value: &ExtraKey<'_>) -> Option<()> {
     match value {
         ExtraKey::None => out.push(b'N'),
@@ -303,13 +598,23 @@ const CBOR_ARRAY: u8 = 0x80;
 const CBOR_NULL: u8 = 0xf6;
 
 /// Write `cbor2.dumps((parent, tuple(block), extra_keys), canonical=True)`.
-fn encode_cbor_key(out: &mut Vec<u8>, parent: &[u8], block: &[u32], extra_keys: &ExtraKey<'_>) {
+fn encode_cbor_key(
+    out: &mut Vec<u8>,
+    parent: &[u8],
+    block: &[u32],
+    extra_keys: &ExtraKey<'_>,
+    chunked: bool,
+) {
     out.push(CBOR_ARRAY | 3);
     write_cbor_head(out, CBOR_BYTES, parent.len() as u64);
     out.extend_from_slice(parent);
     write_cbor_head(out, CBOR_ARRAY, block.len() as u64);
-    for &token in block {
-        write_cbor_head(out, 0x00, token.into());
+    if chunked {
+        write_cbor_ints_chunked(out, block);
+    } else {
+        for &token in block {
+            write_cbor_head(out, 0x00, token.into());
+        }
     }
     write_cbor_value(out, extra_keys);
 }
@@ -449,6 +754,216 @@ mod tests {
                 "{} {}",
                 case.hash_algo, case.name
             );
+        }
+    }
+
+    #[test]
+    fn memo_matches_python_engine_vectors() {
+        let vectors: Vectors = serde_json::from_str(PYTHON_VECTORS).unwrap();
+        for case in vectors.cases {
+            let request = EngineCoreRequest {
+                lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
+                cache_salt: case.cache_salt,
+                ..request(case.prompt_token_ids)
+            };
+            let memo_hasher = hasher(&case.hash_algo, case.block_size, case.num_lookahead_tokens)
+                .with_memo_capacity(1024);
+            for round in 0..2 {
+                let hashes = memo_hasher.hash_request(&request).unwrap();
+                let hashes: Vec<_> = hashes.iter().map(|hash| hex::encode(&hash.0)).collect();
+                assert_eq!(hashes, case.block_hashes, "{} {} round {round}", case.hash_algo, case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn memo_matches_plain_hashing_across_turns_and_evictions() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 150_000) as u32
+        };
+        for (algo, block_size, lookahead, capacity) in [
+            ("sha256", 16, 0, 1024),
+            ("sha256", 16, 1, 1024),
+            ("sha256_cbor", 16, 1, 1024),
+            ("sha256", 64, 1, 7),
+            ("sha256", 16, 2, 3),
+        ] {
+            let plain = hasher(algo, block_size, lookahead);
+            let memo = hasher(algo, block_size, lookahead).with_memo_capacity(capacity);
+            let mut conversations: Vec<Vec<u32>> = (0..4).map(|_| Vec::new()).collect();
+            for turn in 0..40 {
+                let conversation = &mut conversations[turn % 4];
+                let grow = 1 + (next() as usize % 90);
+                conversation.extend((0..grow).map(|_| next()));
+
+                if turn % 7 == 3 && conversation.len() > 5 {
+                    let at = next() as usize % conversation.len();
+                    conversation[at] = next();
+                }
+                for prompt in [conversation.clone(), conversation[..conversation.len() / 2].to_vec()] {
+                    let request = request(prompt);
+                    assert_eq!(
+                        memo.hash_request(&request),
+                        plain.hash_request(&request),
+                        "{algo} bs {block_size} la {lookahead} cap {capacity} turn {turn}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_hash_matches_plain_hashing() {
+        let vectors: Vectors = serde_json::from_str(PYTHON_VECTORS).unwrap();
+        for case in vectors.cases {
+            let request = EngineCoreRequest {
+                lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
+                cache_salt: case.cache_salt,
+                ..request(case.prompt_token_ids)
+            };
+            for memo in [0, 1024] {
+                let hw = hasher(&case.hash_algo, case.block_size, case.num_lookahead_tokens)
+                    .with_fast_hash(true)
+                    .with_memo_capacity(memo);
+                let hashes = hw.hash_request(&request).unwrap();
+                let hashes: Vec<_> = hashes.iter().map(|hash| hex::encode(&hash.0)).collect();
+                assert_eq!(hashes, case.block_hashes, "{} {} memo {memo}", case.hash_algo, case.name);
+            }
+        }
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let tokens: Vec<u32> = (0..20_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % 248_000) as u32
+            })
+            .collect();
+        for (algo, block_size, lookahead) in [("sha256", 640, 1), ("sha256_cbor", 640, 1), ("sha256", 16, 0)] {
+            let plain = hasher(algo, block_size, lookahead);
+            let hw = hasher(algo, block_size, lookahead).with_fast_hash(true).with_memo_capacity(4096);
+            for len in [0, 641, 6_401, 12_345, 20_000] {
+                let request = request(tokens[..len].to_vec());
+                assert_eq!(hw.hash_request(&request), plain.hash_request(&request), "{algo} {len}");
+                assert_eq!(hw.hash_request(&request), plain.hash_request(&request), "{algo} {len} again");
+            }
+        }
+    }
+
+    #[test]
+    fn hash_timing_72k_tokens() {
+        let mut seed = 0x5eed_0072_0000_0001_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 248_000) as u32
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let hw = hasher("sha256", 640, 1).with_fast_hash(true).with_memo_capacity(65_536);
+        let (mut cold, mut cached) = (Vec::new(), Vec::new());
+        for _ in 0..21 {
+            let request = request((0..72_000).map(|_| next()).collect());
+            let t = std::time::Instant::now();
+            let n = hw.hash_request(&request).unwrap().len();
+            cold.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = std::time::Instant::now();
+            assert_eq!(hw.hash_request(&request).unwrap().len(), n);
+            cached.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let tokens: Vec<u32> = (0..72_000).map(|_| next()).collect();
+        let parent = vec![7u8; 32];
+        let mut key = Vec::new();
+        let (mut encode, mut digest) = (Vec::new(), Vec::new());
+        for _ in 0..21 {
+            let t = std::time::Instant::now();
+            let mut bytes = 0;
+            for block in tokens.chunks_exact(640) {
+                key.clear();
+                encode_pickle_key(&mut key, &parent, block, &ExtraKey::Tuple(vec![ExtraKey::None, ExtraKey::Int(5)]), true)
+                    .unwrap();
+                bytes += key.len();
+            }
+            encode.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = std::time::Instant::now();
+            for _ in 0..tokens.len() / 640 {
+                std::hint::black_box(crate::sha256_hw::digest(std::hint::black_box(&key)));
+            }
+            digest.push(t.elapsed().as_secs_f64() * 1e6);
+            assert!(bytes > 0);
+        }
+        println!(
+            "R6F_HASH_TIMING blocks=112 key_bytes={} cold_us={:.1} cached_us={:.1} encode_us={:.1} digest_us={:.1} hw={}",
+            key.len(),
+            median(cold),
+            median(cached),
+            median(encode),
+            median(digest),
+            crate::sha256_hw::hw_available()
+        );
+    }
+
+    #[test]
+    fn chunked_encoders_match_per_token_encoders() {
+        let mut seed = 0x0bad_5eed_1234_5678_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let edges = [0, 1, 23, 24, 255, 256, 65_535, 65_536, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+        for len in [0, 1, 63, 64, 65, 127, 128, 640, 1000] {
+            for round in 0..20 {
+                let tokens: Vec<u32> = (0..len)
+                    .map(|i| match (round + i) % 5 {
+                        0 => edges[next() as usize % edges.len()],
+                        1 => (next() % 256) as u32,
+                        2 => (next() % 65_536) as u32,
+                        3 => (next() % 0x8000_0000) as u32,
+                        _ => (next() % 248_000) as u32,
+                    })
+                    .collect();
+                let mut plain = Vec::new();
+                let plain_ok = tokens.iter().try_for_each(|&t| write_pickle_int(&mut plain, t));
+                let mut chunked = Vec::new();
+                let chunked_ok = write_pickle_ints_chunked(&mut chunked, &tokens);
+                assert_eq!(plain_ok, chunked_ok, "pickle ok len {len} round {round}");
+                if plain_ok.is_some() {
+                    assert_eq!(plain, chunked, "pickle len {len} round {round}");
+                }
+                let mut plain = Vec::new();
+                tokens.iter().for_each(|&t| write_cbor_head(&mut plain, 0x00, t.into()));
+                let mut chunked = Vec::new();
+                write_cbor_ints_chunked(&mut chunked, &tokens);
+                assert_eq!(plain, chunked, "cbor len {len} round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn memo_is_bypassed_for_lora_and_cache_salt() {
+        let plain = hasher("sha256", 4, 0);
+        let memo = hasher("sha256", 4, 0).with_memo_capacity(64);
+        let tokens: Vec<u32> = (0..33).collect();
+        let salted = EngineCoreRequest {
+            cache_salt: Some("salt-1".to_string()),
+            ..request(tokens.clone())
+        };
+        let lora = EngineCoreRequest {
+            lora_request: Some(lora_request("adapter-x", "/path/x")),
+            ..request(tokens.clone())
+        };
+        for request in [&salted, &lora, &request(tokens)] {
+            assert_eq!(memo.hash_request(request), plain.hash_request(request));
+            assert_eq!(memo.hash_request(request), plain.hash_request(request));
         }
     }
 

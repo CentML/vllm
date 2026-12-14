@@ -120,6 +120,16 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.q36.flags_r5_steady import TOKEN_OUT as _R5_TOKEN_OUT_FLAG
+
+_R5_TOKEN_OUT = bool(_R5_TOKEN_OUT_FLAG)
+_R5_LAUNCH = object()
+from vllm.q36 import flags_r6_burst as _R6B
+
+_R6_DRAIN_NOSLEEP = bool(_R6B.DRAIN_NOSLEEP)
+_R6_TIMING = bool(_R6B.TIMING)
+_R6_DRAIN_PREDICT = bool(_R6B.DRAIN_PREDICT)
+_R6_EARLY_WAKE = bool(_R6B.EARLY_WAKE)
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -127,14 +137,14 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
-
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
 
-
 class EngineCore:
     """Inner loop of vLLM's Engine."""
+
+    _q36_late = None
 
     def __init__(
         self,
@@ -241,6 +251,21 @@ class EngineCore:
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
+
+        from vllm.q36.host_runtime import steady_loop as _q36_steady_mod
+
+        self._q36_steady = None
+        from vllm.q36 import flags_tp4 as _q36_ft
+
+        if _q36_steady_mod.loop_mode() > 0 or _q36_steady_mod.shm_enabled() or bool(_q36_ft.TP4_STEADY_BURST):
+            self._q36_steady = _q36_steady_mod.SteadyLoopController(
+                self, vllm_config.parallel_config.data_parallel_rank
+            )
+            if self._q36_steady.mode == 0 and bool(_q36_ft.TP4_STEADY_BURST):
+                self._q36_steady.mode = 2
+            if self._q36_steady.mode == 1:
+                self.batch_queue_size = 1
+                self.batch_queue = None
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -278,15 +303,30 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
+
+        from vllm.q36.host_runtime import step_trace as _q36_step_trace
+
+        self._q36_step_trace = _q36_step_trace.maybe_install(self)
+
+        if os.environ.get("Q36_VERIFIED_PROBE"):
+            from vllm.q36.host_runtime import verified_probe as _q36_verified_probe
+
+            _q36_verified_probe.maybe_install(self)
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
+        self._r6_drained = False
+        self._r6_burst_out = False
 
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
+
+        from vllm.q36.decode_residuals import serving_warmup as _q36_serving_warmup
+
+        _q36_serving_warmup.maybe_run(self)
 
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
@@ -730,7 +770,28 @@ class EngineCore:
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
-                model_output = self.model_executor.sample_tokens(grammar_output)
+                if self._q36_steady is not None and self._q36_steady.mode > 0:
+                    from vllm.q36.tp4 import steady_burst as _q36_tp4_sb
+
+                    if _q36_tp4_sb.enabled_in_core(self):
+                        burst_out, fb_mro = _q36_tp4_sb.maybe_run_tp4_burst(
+                            self._q36_steady, scheduler_output, grammar_output
+                        )
+                        if burst_out is not None:
+                            return burst_out, True
+                        model_output = fb_mro if fb_mro is not None else self.model_executor.sample_tokens(grammar_output)
+                    else:
+                        sample_fut = self.model_executor.sample_tokens(
+                            grammar_output, non_block=True
+                        )
+                        burst_out = self._q36_steady.maybe_run_burst(
+                            scheduler_output, getattr(sample_fut, "async_output", None)
+                        )
+                        if burst_out is not None:
+                            return burst_out, True
+                        model_output = self._wait_for_output(sample_fut)
+                else:
+                    model_output = self.model_executor.sample_tokens(grammar_output)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -774,6 +835,34 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
+    def _r5_defer_launch(self, so: SchedulerOutput, batch_queue: deque, late: Any) -> bool:
+
+        if (
+            len(batch_queue) != 1
+            or batch_queue[0][0] is _R5_LAUNCH
+            or self.deferred_step is not None
+            or late is not None
+            or self.is_pooling_model
+            or self.is_mm_encoder_only
+            or so.total_num_scheduled_tokens <= 0
+            or so.pending_structured_output_tokens
+            or so.has_structured_output_requests
+            or (self._q36_steady is not None and self._q36_steady.mode == 2)
+        ):
+            return False
+        head = batch_queue[0][1]
+        reqs = self.scheduler.requests
+        for nr in head.scheduled_new_reqs:
+            r = reqs.get(nr.req_id)
+            if r is not None and nr.num_computed_tokens + head.num_scheduled_tokens.get(nr.req_id, 0) >= r.num_prompt_tokens:
+                return True
+        cr = head.scheduled_cached_reqs
+        for rid, nct in zip(cr.req_ids, cr.num_computed_tokens):
+            r = reqs.get(rid)
+            if r is not None and nct < r.num_prompt_tokens <= nct + head.num_scheduled_tokens.get(rid, 0):
+                return True
+        return False
+
     def step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
@@ -797,53 +886,130 @@ class EngineCore:
         # the scheduler may return an empty batch if all requests are scheduled.
         # Note that this is not blocking.
         assert len(batch_queue) < self.batch_queue_size
+        if batch_queue and batch_queue[0][0] is _R5_LAUNCH:
+
+            _, r5_so, _ = batch_queue.popleft()
+            with self.log_error_detail(r5_so):
+                r5_exec = self.model_executor.execute_model(r5_so, non_block=True)
+            r5_fut = self.model_executor.sample_tokens(
+                self.scheduler.get_grammar_bitmask(r5_so), non_block=True
+            )
+            batch_queue.appendleft((r5_fut, r5_so, r5_exec))
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        _q36_drain = (
+            self._q36_steady is not None
+            and self._q36_steady.mode == 2
+            and len(batch_queue) == 1
+            and self.deferred_step is None
+            and self._q36_steady.should_drain_for_burst()
+        )
+        if _q36_drain and _R6_DRAIN_PREDICT and batch_queue[0][0] is not _R5_LAUNCH:
+
+            from vllm.q36.tp4 import steady_burst as _q36_tp4_sb
+
+            if _q36_tp4_sb.enabled_in_core(self) and not _q36_tp4_sb.next_step_may_burst(self):
+                _q36_drain = False
+                self._r6_nodrain = getattr(self, "_r6_nodrain", 0) + 1
+                if self._r6_nodrain in (1, 1000) or self._r6_nodrain % 10000 == 0:
+                    logger.info("q36 r6 drain predict: %d drains skipped (next step cannot burst)", self._r6_nodrain)
+
+        self._r6_drained = _q36_drain
+        if not _q36_drain and self.deferred_step is None and self.scheduler.should_schedule():
+            _q36_late = self._q36_late
+            if _q36_late is not None:
+                _q36_late.before_schedule(batch_queue)
+                _q36_t0 = time.monotonic()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
-                )
-            if not self.is_mm_encoder_only:
-                model_executed = scheduler_output.total_num_scheduled_tokens > 0
-            if model_executed:
+
+            _r5_defer = _R5_TOKEN_OUT and self._r5_defer_launch(scheduler_output, batch_queue, _q36_late)
+            if _r5_defer:
                 self.num_executed_steps += 1
-
-            if self.is_pooling_model or not model_executed:
-                # No sampling required (no requests scheduled).
-                future = cast(Future[ModelRunnerOutput], exec_future)
+                model_executed = True
+                batch_queue.appendleft((_R5_LAUNCH, scheduler_output, None))
+                self._r5_deferrals = getattr(self, "_r5_deferrals", 0) + 1
+                if self._r5_deferrals in (1, 100) or self._r5_deferrals % 5000 == 0:
+                    logger.info("q36 r5 token-out: %d launches deferred behind a first-token step", self._r5_deferrals)
             else:
-                if not scheduler_output.pending_structured_output_tokens:
-                    if scheduler_output.has_structured_output_spec_decode:
-                        draft_token_ids = self.model_executor.take_draft_token_ids()
-                        if draft_token_ids is not None:
-                            self.scheduler.update_draft_token_ids_in_output(
-                                draft_token_ids, scheduler_output
-                            )
-                    # We aren't waiting for any tokens, get any grammar output
-                    # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
+                with self.log_error_detail(scheduler_output):
+                    exec_future = self.model_executor.execute_model(
+                        scheduler_output, non_block=True
                     )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
-                else:
-                    # We need to defer sampling until we have processed the model
-                    # outputs from the prior steps.
-                    self.deferred_step = (scheduler_output, exec_future)
+                if _q36_late is not None:
+                    _q36_te = time.monotonic()
+                if not self.is_mm_encoder_only:
+                    model_executed = scheduler_output.total_num_scheduled_tokens > 0
+                if model_executed:
+                    self.num_executed_steps += 1
 
-            if self.deferred_step is None:
-                # Add this step's future to the queue.
-                batch_queue.appendleft((future, scheduler_output, exec_future))
-                if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.should_schedule()
+                if self.is_pooling_model or not model_executed:
+
+                    future = cast(Future[ModelRunnerOutput], exec_future)
+                else:
+                    if not scheduler_output.pending_structured_output_tokens:
+                        if scheduler_output.has_structured_output_spec_decode:
+                            draft_token_ids = self.model_executor.take_draft_token_ids()
+                            if draft_token_ids is not None:
+                                self.scheduler.update_draft_token_ids_in_output(
+                                    draft_token_ids, scheduler_output
+                                )
+
+                        grammar_output = self.scheduler.get_grammar_bitmask(
+                            scheduler_output
+                        )
+                        from vllm.q36.tp4 import steady_burst as _q36_tp4_sb
+
+                        if (
+                            not batch_queue
+                            and self._q36_steady is not None
+                            and self._q36_steady.mode == 2
+                            and _q36_tp4_sb.enabled_in_core(self)
+                        ):
+                            burst_out, fb_mro = _q36_tp4_sb.maybe_run_tp4_burst(
+                                self._q36_steady, scheduler_output, grammar_output
+                            )
+                            if burst_out is not None:
+                                self._r6_burst_out = True
+                                return burst_out, True
+                            if fb_mro is not None:
+                                future = Future()
+                                future.set_result(fb_mro)
+                            else:
+                                future = self.model_executor.sample_tokens(
+                                    grammar_output, non_block=True
+                                )
+                        else:
+                            future = self.model_executor.sample_tokens(
+                                grammar_output, non_block=True
+                            )
+                    else:
+
+                        self.deferred_step = (scheduler_output, exec_future)
+
+                if _q36_late is not None and model_executed:
+                    _q36_late.on_launched(scheduler_output, _q36_t0, _q36_te, time.monotonic())
+                if (
+                    self.deferred_step is None
+                    and not batch_queue
+                    and model_executed
+                    and self._q36_steady is not None
+                    and self._q36_steady.mode == 2
+                    and getattr(self.model_executor, "driver_worker", None) is not None
                 ):
-                    # Don't block on next worker response unless the queue is full
-                    # or there are no more requests to schedule.
-                    return None, model_executed
+                    burst_out = self._q36_steady.maybe_run_burst(
+                        scheduler_output, getattr(future, "async_output", None)
+                    )
+                    if burst_out is not None:
+                        return burst_out, True
+                if self.deferred_step is None:
+
+                    batch_queue.appendleft((future, scheduler_output, exec_future))
+                    if len(batch_queue) < self.batch_queue_size and (
+                        model_executed or self.scheduler.should_schedule()
+                    ):
+
+                        return None, model_executed
 
         elif not batch_queue:
             # Queue is empty. We should not reach here since this method should
@@ -858,7 +1024,13 @@ class EngineCore:
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
         with self.log_error_detail(scheduler_output):
+            if self._q36_late is not None:
+                from vllm.q36.host_runtime import event_wait as _q36_ew
+
+                _q36_seq = _q36_ew.SEQ
             model_output = self._wait_for_output(future)
+            if self._q36_late is not None:
+                self._q36_late.on_ready(scheduler_output, _q36_seq)
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -922,6 +1094,8 @@ class EngineCore:
             self.model_executor.shutdown()
         if self.scheduler:
             self.scheduler.shutdown()
+        if self._q36_steady is not None:
+            self._q36_steady.close()
 
         # Undo the gc.freeze() from __init__ so that the objects allocated
         # during engine startup (model weights, KV caches, etc.) become
@@ -1361,12 +1535,10 @@ class EngineCore:
     ):
         raise NotImplementedError
 
-
 class EngineShutdownState(IntEnum):
     RUNNING = 0
     REQUESTED = 1
     SHUTTING_DOWN = 2
-
 
 # Input types that EngineCoreProc handles while waiting for a step's output.
 # Others are deferred until the step completes.
@@ -1382,7 +1554,6 @@ _INPUT_SPIN_DURATION_S = 1.0
 # With a free batch slot, how often to check for new requests after spinning.
 _INPUT_POLL_INTERVAL_S = 0.001
 
-
 class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 
@@ -1390,6 +1561,8 @@ class EngineCoreProc(EngineCore):
     addresses: EngineZmqAddresses
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
+
+    _q36_ingress_on_recv: Callable[[], None] | None = None
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1480,6 +1653,20 @@ class EngineCoreProc(EngineCore):
                     engine=self,
                     parallel_config=vllm_config.parallel_config,
                 )
+
+            from vllm.q36 import ingress as _q36_ingress
+
+            _q36_ingress.install(self)
+
+            from vllm.q36.host_runtime import late_sched as _q36_late_sched
+            from vllm.q36.host_runtime import ttft_ctl as _q36_ttft_ctl
+
+            self._q36_late = _q36_late_sched.maybe_install(self)
+            _q36_ttft_ctl.maybe_install(self)
+
+            from vllm.q36.host_runtime import launch_trace as _r6t_launch_trace
+
+            self._r6t_launch_trace = _r6t_launch_trace.maybe_install(self)
 
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
@@ -1975,14 +2162,28 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
+        if _R6_TIMING and self._q36_steady is not None:
+            from vllm.q36.tp4.steady_burst import r6_log_timing
+
+            r6_log_timing(self._q36_steady)
         # Post-step hook.
         self.post_step(model_executed)
 
+        if _R6_DRAIN_NOSLEEP and outputs and (self._r6_drained or self._r6_burst_out):
+
+            q = self.output_queue
+            for _ in range(20):
+                time.sleep(0.00005)
+                if q.empty():
+                    break
+        self._r6_burst_out = False
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
         if not model_executed and self.scheduler.has_requests():
-            time.sleep(0.001)
+
+            if not (_R6_DRAIN_NOSLEEP and self._r6_drained):
+                time.sleep(0.001)
 
         return model_executed
 
@@ -2290,6 +2491,11 @@ class EngineCoreProc(EngineCore):
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
+            early_verify_shm=(
+                self._q36_steady.ready_config()
+                if self._q36_steady is not None
+                else None
+            ),
             device_type=self.vllm_config.device_config.device_type,
             kv_cache_groups=self._kv_cache_group_metadata(),
         )
@@ -2354,6 +2560,11 @@ class EngineCoreProc(EngineCore):
                 for input_socket, _ in poller.poll():
                     # (RequestType, RequestData)
                     type_frame, *data_frames = input_socket.recv_multipart(copy=False)
+                    if _R6_EARLY_WAKE and self._q36_steady is not None:
+
+                        self._q36_steady.signal_py_wake()
+                    if self._q36_ingress_on_recv is not None:
+                        self._q36_ingress_on_recv()
                     # NOTE(yongji): ignore READY message sent by DP coordinator
                     # that is used to notify newly started engines
                     if type_frame.buffer == b"READY":
@@ -2400,6 +2611,8 @@ class EngineCoreProc(EngineCore):
 
                     # Push to input queue for core busy loop.
                     self.input_queue.put_nowait((request_type, request))
+                    if self._q36_steady is not None:
+                        self._q36_steady.signal_py_wake()
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
@@ -2709,7 +2922,6 @@ class EngineCoreProc(EngineCore):
                 by_client[request.client_index].add(request.request_id)
             for client_index, req_ids in by_client.items():
                 self._send_abort_outputs_to_client(list(req_ids), client_index)
-
 
 class DPEngineCoreProc(EngineCoreProc):
     """ZMQ-wrapper for running EngineCore in background process
@@ -3137,7 +3349,6 @@ class DPEngineCoreProc(EngineCoreProc):
         state.run_pre_kv_init_states()
         self.process_input_queue_block = False
 
-
 class EngineCoreActorMixin:
     """Ray actor for running EngineCore in a data parallel context."""
 
@@ -3263,7 +3474,6 @@ class EngineCoreActorMixin:
         finally:
             self.shutdown()  # type: ignore[attr-defined]
 
-
 class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
     """Used for MoE model data parallel cases."""
 
@@ -3285,7 +3495,6 @@ class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
         DPEngineCoreProc.__init__(
             self, vllm_config, local_client, "", executor_class, collect_stats
         )
-
 
 class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
     """Used for non-MoE and/or non-DP cases."""

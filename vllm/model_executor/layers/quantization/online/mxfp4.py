@@ -48,6 +48,7 @@ from vllm.model_executor.utils import replace_parameter
 # and MoE oracle paths.
 MXFP4_BLOCK_SIZE = 32
 
+_ONLINE_MXFP4_PERMUTE_CACHE: dict = {}
 
 def _quantize_mxfp4_moe_weight(
     weight: torch.Tensor,
@@ -57,6 +58,13 @@ def _quantize_mxfp4_moe_weight(
     Returns packed FP4 weights (uint8, two values per byte) and per-block
     (group-32) e8m0 scales (uint8), one pair per expert.
     """
+
+    from vllm.q36.moe_gemm.weights import maybe_q36_mxfp4_quantize
+
+    q36 = maybe_q36_mxfp4_quantize(weight)
+    if q36 is not None:
+        return q36
+
     num_experts = weight.size(0)
     first_quant, first_scale = mxfp4_quantize(weight[0])
     # Pre-allocate the output tensors rather than stacking.
@@ -77,7 +85,6 @@ def _quantize_mxfp4_moe_weight(
         w_quant[i], w_scales[i] = mxfp4_quantize(weight[i])
 
     return w_quant, w_scales
-
 
 class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
     """Online MXFP4 linear method.
@@ -150,7 +157,6 @@ class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
 
     def fuse_input_hadamard(self, layer: Module, size: int) -> bool:
         return self.kernel.fuse_input_hadamard(size)
-
 
 class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """MoE method for online MXFP4 (block) quantization."""
@@ -263,6 +269,9 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_bias=w2_bias,
                 activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
+
+                _cache_permute_indices=_ONLINE_MXFP4_PERMUTE_CACHE,
+
             )
         )
 

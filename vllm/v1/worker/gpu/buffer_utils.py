@@ -30,11 +30,25 @@ _WRITE_BLOCK_SIZE = 1024
 _BUFFER_TYPES = (np.ndarray, array.array)
 _Chunk: TypeAlias = "np.ndarray | array.array[Any]"
 
+from vllm.q36.flags_r6_prefill import R6_PREFILL_PREP_FAST as _R6_PF_FLAG  # noqa: E402
+
+_R6_PREP_FAST = bool(_R6_PF_FLAG)
+
+class TokenTail:
+
+    __slots__ = ("full", "start")
+
+    def __init__(self, full: Sequence[int], start: int) -> None:
+        assert 0 <= start <= len(full)
+        self.full = full
+        self.start = start
+
+    def __len__(self) -> int:
+        return len(self.full)
 
 def set_default_max_concurrency(n: int) -> None:
     global _DEFAULT_MAX_CONCURRENCY
     _DEFAULT_MAX_CONCURRENCY = max(2, n)
-
 
 class UvaBuffer:
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
@@ -46,7 +60,6 @@ class UvaBuffer:
 
     def uva(self, n: int | None = None) -> torch.Tensor:
         return self._uva[:n] if n is not None else self._uva
-
 
 class NonUvaBuffer:
     """Explicit-copy fallback for platforms without UVA."""
@@ -84,7 +97,6 @@ class NonUvaBuffer:
         if n is None:
             return self._uva.copy_(self.cpu, non_blocking=True)
         return self._uva[:n].copy_(self.cpu[:n], non_blocking=True)
-
 
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
@@ -142,7 +154,6 @@ class UvaBufferPool:
         # CPU-to-GPU copy
         return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
 
-
 class UvaBackedTensor:
     def __init__(
         self,
@@ -164,7 +175,6 @@ class UvaBackedTensor:
         # CPU-to-CPU copy
         self.gpu = self.pool.copy_to_uva(self.np[:n] if n is not None else self.np)
         return self.gpu
-
 
 class StagedWriteTensor:
     def __init__(
@@ -226,6 +236,9 @@ class StagedWriteTensor:
         """
         assert index >= 0
         assert start >= 0
+        if isinstance(x, TokenTail):
+            self.stage_write(index, start + x.start, x.full[x.start :])
+            return
         n = len(x)
         if not n:
             return
@@ -297,7 +310,6 @@ class StagedWriteTensor:
             return self._staged_write_chunks
         return [*self._staged_write_chunks, self._staged_write_contents]
 
-
 class FusedStagedWriter:
     """Applies the staged writes of several `StagedWriteTensor`s at once."""
 
@@ -351,25 +363,33 @@ class FusedStagedWriter:
         cu_lens_uva = self.cu_lens.copy_to_uva(cu_lens)
         contents_uva = self.contents.copy_chunks_to_uva(contents, content_base)
 
-        _apply_write_kernel[(len(group_ids), _num_write_chunks(max_len))](
-            output_ptrs,
-            output_strides,
-            indices_uva,
-            starts_uva,
-            contents_uva,
-            cu_lens_uva,
-            group_ids_uva,
-            BLOCK_SIZE=_WRITE_BLOCK_SIZE,
-            MULTI_GROUP=True,
-        )
+        if _R6_PREP_FAST:
+            from vllm.q36.mixed_step.r6_triton import prep_launcher
+
+            prep_launcher("write").launch(
+                (len(group_ids), _num_write_chunks(max_len)), self.device.index, {}, output_ptr=output_ptrs,
+                output_stride=output_strides, write_indices_ptr=indices_uva, write_starts_ptr=starts_uva,
+                write_contents_ptr=contents_uva, write_cu_lens_ptr=cu_lens_uva, write_group_ids_ptr=group_ids_uva,
+                BLOCK_SIZE=_WRITE_BLOCK_SIZE, MULTI_GROUP=True,
+            )
+        else:
+            _apply_write_kernel[(len(group_ids), _num_write_chunks(max_len))](
+                output_ptrs,
+                output_strides,
+                indices_uva,
+                starts_uva,
+                contents_uva,
+                cu_lens_uva,
+                group_ids_uva,
+                BLOCK_SIZE=_WRITE_BLOCK_SIZE,
+                MULTI_GROUP=True,
+            )
         for t in tensors:
             t.clear_staged_writes()
-
 
 def _num_write_chunks(max_len: int) -> int:
     # One program per _WRITE_BLOCK_SIZE-element chunk.
     return max(triton.cdiv(max_len, _WRITE_BLOCK_SIZE), 1)
-
 
 @triton.jit
 def _apply_write_kernel(
@@ -406,7 +426,6 @@ def _apply_write_kernel(
     mask = block < content_len
     content = tl.load(write_contents_ptr + cu_start + block, mask=mask)
     tl.store(row_ptr + block, content, mask=mask)
-
 
 @triton.jit
 def _load_ptr(ptr_to_ptr, elem_dtype):

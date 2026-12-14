@@ -1,0 +1,6 @@
+{
+  "nvcc_flags": ["-DQ36K_TP4_RANK"],
+  "cxx_flags": ["-DQ36K_TP4_RANK"],
+  "include_dirs": ["vendor/include", "vendor"],
+  "exclude": ["vendor/**/*.cu", "vendor/*/*.cu"]
+}

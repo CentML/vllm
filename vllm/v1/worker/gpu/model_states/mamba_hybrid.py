@@ -40,6 +40,58 @@ from vllm.v1.worker.mamba_utils import (
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup
 
+_R5_MTP_SETUP: Any = False
+
+from vllm.q36.flags_r6_prefill import R6_PREFILL_PREP_FAST as _R6_PF_FLAG  # noqa: E402
+
+_R6_PREP_FAST = bool(_R6_PF_FLAG)
+
+from vllm.q36.flags_r6f_prefill2 import R6F_PREFILL2_ALIGNED_FAST as _R6F_AF_FLAG  # noqa: E402
+
+_R6F_ALIGNED_FAST = bool(_R6F_AF_FLAG)
+_R6F_ALIGNED_FL: list = []
+
+def _r6f_aligned_state_indices(ctx: MambaSpecDecodeGPUContext, seq_lens: torch.Tensor, num_reqs: int) -> torch.Tensor:
+
+    assert ctx.is_initialized
+    assert seq_lens.is_cuda or seq_lens.is_xpu
+    assert 0 <= num_reqs <= seq_lens.shape[0]
+    assert ctx.aligned_state_indices is not None
+    assert num_reqs <= ctx.aligned_state_indices.shape[1]
+    if num_reqs == 0:
+        return ctx.aligned_state_indices[:, :0]
+    if not _R6F_ALIGNED_FL:
+        from vllm.q36.mixed_step.r6_triton import FastLaunch
+        from vllm.v1.worker.mamba_utils import get_aligned_state_indices_multi_group_kernel
+
+        _R6F_ALIGNED_FL.append(FastLaunch(get_aligned_state_indices_multi_group_kernel))
+        from vllm.q36.mixed_step.r6f_log import once
+
+        once("aligned", "aligned_fast: aligned state indices through FastLaunch (first step: %d rows)", num_reqs)
+    out = ctx.aligned_state_indices
+    num_state_slots = out.shape[2]
+    block_rows = 32
+    _R6F_ALIGNED_FL[0].launch(
+        (triton.cdiv(num_reqs, block_rows),), seq_lens.device.index, {"num_warps": 1},
+        block_table_ptrs_ptr=ctx.aligned_index_block_table_ptrs, seq_lens_ptr=seq_lens, state_indices_ptr=out,
+        block_table_stride_req=ctx.block_table_stride_req, seq_lens_stride=seq_lens.stride(0),
+        state_indices_stride_0=out.stride(0), state_indices_stride_1=out.stride(1),
+        state_indices_stride_2=out.stride(2), num_requests=num_reqs, CACHE_BLOCK_SIZE=ctx.block_size,
+        NUM_GROUPS=ctx.num_groups, BLOCK_GROUPS=triton.next_power_of_2(ctx.num_groups),
+        NUM_STATE_SLOTS=num_state_slots, BLOCK_STATE_SLOTS=triton.next_power_of_2(num_state_slots),
+        BLOCK_ROWS=block_rows,
+    )
+    return out[:, :num_reqs]
+
+def _r5_mtp_setup() -> Any:
+    global _R5_MTP_SETUP
+    if _R5_MTP_SETUP is False:
+        try:
+            from vllm.q36.mtp_tail2 import setup as m
+        except ImportError:
+            m = None
+        _R5_MTP_SETUP = m
+    return _R5_MTP_SETUP
 
 @dataclass
 class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
@@ -47,6 +99,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
+    q36_req_slots: torch.Tensor | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
@@ -73,7 +126,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
-        return {
+        kwargs = {
             "num_accepted_tokens": None
             if self.num_accepted_tokens is None
             else self.num_accepted_tokens[:num_reqs],
@@ -82,9 +135,18 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             else self.num_decode_draft_tokens_cpu[:num_reqs],
         }
 
+        if self.q36_req_slots is not None and isinstance(
+            attn_metadata_builder, GDNAttentionMetadataBuilder
+        ):
+            kwargs["q36_req_slots"] = self.q36_req_slots[:num_reqs]
+
+        return kwargs
 
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
+
+    _q36_gdn: Any = None
+    _q36_zero_off: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -118,6 +180,19 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+
+        from vllm.q36.gdn.runtime import get_runtime as _q36_gdn_runtime
+
+        self._q36_gdn = _q36_gdn_runtime()
+        self._q36_zero_off = (
+            torch.zeros(self.max_num_reqs, dtype=torch.int32, device=self.device)
+            if self._q36_gdn is not None
+            else None
+        )
+
+        from vllm.q36.copy_batch import plan_for as _q36_cb_plan
+
+        self._q36_cb = _q36_cb_plan(self)
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -134,8 +209,13 @@ class MambaHybridModelState(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
+
+        if self._q36_cb is not None and self._q36_cb.admit(req_index, new_req_data):
+            return
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
+        if self._q36_gdn is not None:
+            self._q36_gdn.reset_request(req_index)
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -155,6 +235,17 @@ class MambaHybridModelState(DefaultModelState):
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
             )
+
+        if self._q36_gdn is not None:
+            self._q36_gdn.bind(
+                kv_cache_config,
+                {
+                    gid: block_tables.block_tables[gid].gpu
+                    for gid in range(len(kv_cache_config.kv_cache_groups))
+                },
+                self.cache_config.mamba_block_size or 0,
+            )
+
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
         if self._mamba_state_copy_funcs is None:
@@ -213,24 +304,37 @@ class MambaHybridModelState(DefaultModelState):
         # scheduling.
         block = 256
         grid = (triton.cdiv(num_reqs, block),)
-        preprocess_mamba_align_fused_kernel[grid](
-            input_batch.idx_mapping,
-            self._mamba_state_idx_gpu,
-            num_computed_tokens,
-            input_batch.query_start_loc,
-            self.num_accepted_tokens_gpu,
-            self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
-            num_reqs,
-            BLOCK_SIZE=block,
-            MAMBA_BLOCK_SIZE=ctx.block_size,
-        )
+
+        if _R6_PREP_FAST:
+            from vllm.q36.mixed_step.r6_triton import prep_launcher
+
+            prep_launcher("mamba_pre").launch(
+                grid, input_batch.idx_mapping.device.index, {}, idx_mapping_ptr=input_batch.idx_mapping,
+                state_idx_ptr=self._mamba_state_idx_gpu, num_computed_tokens_ptr=num_computed_tokens,
+                query_start_loc_ptr=input_batch.query_start_loc, num_accepted_tokens_ptr=self.num_accepted_tokens_gpu,
+                src_col_ptr=self._mamba_src_col_gpu, src_off_ptr=self._mamba_src_off_gpu, num_reqs=num_reqs,
+                BLOCK_SIZE=block, MAMBA_BLOCK_SIZE=ctx.block_size,
+            )
+        else:
+            preprocess_mamba_align_fused_kernel[grid](
+                input_batch.idx_mapping,
+                self._mamba_state_idx_gpu,
+                num_computed_tokens,
+                input_batch.query_start_loc,
+                self.num_accepted_tokens_gpu,
+                self._mamba_src_col_gpu,
+                self._mamba_src_off_gpu,
+                num_reqs,
+                BLOCK_SIZE=block,
+                MAMBA_BLOCK_SIZE=ctx.block_size,
+            )
 
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,
             self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
+
+            self._mamba_src_off_gpu if self._q36_gdn is None else self._q36_zero_off,
             input_batch.idx_mapping,
         )
         if replayssm is not None:
@@ -329,9 +433,14 @@ class MambaHybridModelState(DefaultModelState):
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
-                all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
-                )
+                if _R6F_ALIGNED_FAST:
+                    all_group_indices = _r6f_aligned_state_indices(
+                        ctx, input_batch.seq_lens, num_reqs
+                    )
+                else:
+                    all_group_indices = ctx.compute_aligned_state_indices(
+                        input_batch.seq_lens, num_reqs
+                    )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
                     aligned = all_group_indices[group_idx]
@@ -349,6 +458,10 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
+
+            q36_req_slots=None
+            if (self._q36_gdn is None or for_capture)
+            else input_batch.idx_mapping,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -407,11 +520,24 @@ class MambaHybridModelState(DefaultModelState):
             if not isinstance(num_sampled, int):
                 # idx_mapping may contain -1 sentinels (filtered rows) under PP; the
                 # kernel skips them rather than scattering with a host-side gather.
-                _scatter_num_accepted_kernel[(num_reqs,)](
-                    idx_mapping,
-                    num_sampled,
-                    self.num_accepted_tokens_gpu,
-                )
+
+                _r5_setup = _r5_mtp_setup()
+
+                def _scatter():
+                    _scatter_num_accepted_kernel[(num_reqs,)](
+                        idx_mapping,
+                        num_sampled,
+                        self.num_accepted_tokens_gpu,
+                    )
+
+                if not (
+                    _r5_setup is not None
+                    and _r5_setup.pending() is not None
+                    and _r5_setup.defer_num_accepted(
+                        idx_mapping, num_sampled, self.num_accepted_tokens_gpu, _scatter
+                    )
+                ):
+                    _scatter()
             else:
                 # Fill with single value.
                 _fill_num_accepted_kernel[(num_reqs,)](
@@ -431,6 +557,16 @@ class MambaHybridModelState(DefaultModelState):
             )
 
         if not num_reqs:
+            return
+
+        if self._q36_gdn is not None:
+            pc = self.prefix_caching and num_computed_tokens is not None
+            self._q36_gdn.end_step(
+                idx_mapping,
+                num_sampled,
+                num_computed_tokens if pc else None,
+                self._mamba_state_idx_gpu if pc else None,
+            )
             return
 
         # Save the running state at a crossed block boundary when spec-decode
@@ -496,7 +632,6 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs=num_reqs,
         )
 
-
 @triton.jit
 def _scatter_num_accepted_kernel(
     idx_mapping_ptr,  # [num_reqs] batch_idx -> req_state_idx (-1 to skip)
@@ -509,7 +644,6 @@ def _scatter_num_accepted_kernel(
         return
     num_sampled = tl.load(num_sampled_ptr + row)
     tl.store(num_accepted_ptr + req_state_idx, tl.maximum(num_sampled, 1))
-
 
 @triton.jit
 def _fill_num_accepted_kernel(

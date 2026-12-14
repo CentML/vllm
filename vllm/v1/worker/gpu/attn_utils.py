@@ -52,7 +52,6 @@ if TYPE_CHECKING:
         CudaGraphManager,
     )
 
-
 @dataclass(frozen=True, slots=True)
 class AttentionCGSupportInfo:
     min_cg_support: AttentionCGSupport = AttentionCGSupport.ALWAYS
@@ -70,7 +69,6 @@ class AttentionCGSupportInfo:
             return AttentionCGSupportInfo(support, backend)
         return self
 
-
 @dataclass(frozen=True, slots=True)
 class FastPrefillBatchMetadata:
     """Per-step inputs for the KV-sharing fast prefill path."""
@@ -78,7 +76,6 @@ class FastPrefillBatchMetadata:
     logits_indices_padded: torch.Tensor
     num_logits_indices: int
     max_logits_per_req: int
-
 
 class FastPrefillHelper:
     """Decides per step whether to arm the KV-sharing fast prefill path, and
@@ -133,7 +130,6 @@ class FastPrefillHelper:
             max_logits_per_req=int(np.diff(cu_num_logits_np).max()),
         )
 
-
 def get_kv_cache_layer_configs(
     vllm_config: VllmConfig,
 ) -> dict[str, KVCacheLayerConfig]:
@@ -156,7 +152,6 @@ def get_kv_cache_layer_configs(
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs
 
-
 def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
@@ -165,7 +160,6 @@ def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
         for layer_name, attn_module in attn_layers.items()
         if (kv_tgt_layer := getattr(attn_module, "kv_sharing_target_layer_name", None))
     }
-
 
 def get_kv_sharing_fast_prefill_eligible_layers(
     vllm_config: VllmConfig, draft_layer_names: set[str] | None = None
@@ -195,7 +189,6 @@ def get_kv_sharing_fast_prefill_eligible_layers(
             break
         eligible_layers.add(layer_name)
     return eligible_layers
-
 
 def init_attn_backend(
     kv_cache_config: KVCacheConfig,
@@ -310,7 +303,6 @@ def init_attn_backend(
     attn_cg_support_info = get_attn_cg_support(attn_groups, vllm_config)
     return attn_groups, attn_cg_support_info, kernel_block_sizes
 
-
 def get_attn_cg_support(
     attn_groups: list[list[AttentionGroup]],
     vllm_config: VllmConfig,
@@ -338,7 +330,6 @@ def get_attn_cg_support(
         min_cg_attn_backend=min_cg_attn_backend,
     )
 
-
 def get_query_lens_mismatch_unsupported_backend(
     attn_groups: list[list[AttentionGroup]],
     checked_layer_names: set[str] | None = None,
@@ -358,7 +349,6 @@ def get_query_lens_mismatch_unsupported_backend(
             if not group.backend.supports_device_cpu_query_lens_mismatch():
                 return group.backend.__name__
     return None
-
 
 def get_varlen_cudagraph_unsupported_backend(
     attn_groups: list[list[AttentionGroup]],
@@ -392,7 +382,6 @@ def get_varlen_cudagraph_unsupported_backend(
             if bound is None or bound < max_query_len:
                 return group.backend.__name__, bound
     return None
-
 
 def init_kv_cache(
     forward_context: dict[str, Any],
@@ -431,7 +420,6 @@ def init_kv_cache(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )
 
-
 def bind_kv_caches(
     kv_caches: dict[str, torch.Tensor],
     forward_context: dict[str, Any],
@@ -449,7 +437,6 @@ def bind_kv_caches(
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 
-
 def build_slot_mappings_by_layer(
     slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
 ) -> dict[str, torch.Tensor]:
@@ -459,7 +446,6 @@ def build_slot_mappings_by_layer(
         for layer_name in kv_cache_group.layer_names:
             slot_mappings_by_layer[layer_name] = slot_mapping
     return slot_mappings_by_layer
-
 
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
@@ -510,11 +496,30 @@ def build_attn_metadata(
     # groups re-gather those from the first group's metadata. Also at capture,
     # so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+
+    q36_lean_md = None
+    if not for_cudagraph_capture:
+        from vllm.q36.mixed_graphs import gdn as _q36_mgg
+
+        _q36_mg = _q36_mgg.get()
+        q36_lean_md = _q36_mg.lean_md if _q36_mg is not None else None
+
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         groups = groups_with_metadata_builders(attn_groups[i])
         if not groups:
             continue
+
+        if q36_lean_md is not None and all(
+            isinstance(g.kv_cache_spec, MambaSpec)
+            and getattr(g.get_metadata_builder(ubatch_idx), "_q36", False)
+            for g in groups
+        ):
+            for g in groups:
+                for layer_name in g.layer_names:
+                    attn_metadata[layer_name] = q36_lean_md
+            continue
+
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]
         # Per-group causal for hybrid drafters (mixed SWA/full attention).
@@ -570,6 +575,25 @@ def build_attn_metadata(
                 and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
+
+            q36_regroup = None
+            if (
+                reuse_key is None
+                and attn_metadata_builder.supports_update_block_table
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and not for_cudagraph_capture
+            ):
+                from vllm.q36.mixed_step import meta as _q36_meta
+
+                if _q36_meta.enabled():
+                    q36_regroup = (attn_group.kv_cache_spec, type(attn_metadata_builder), "q36")
+                    prev = cached_metadata.get(q36_regroup)
+                    if prev is not None and _q36_meta.supports(attn_metadata_builder, prev):
+                        metadata = _q36_meta.regroup(attn_metadata_builder, prev, common_attn_metadata)
+                        for layer_name in attn_group.layer_names:
+                            attn_metadata[layer_name] = metadata
+                        continue
+
             if reuse_key in cached_metadata:
                 metadata = attn_metadata_builder.update_block_table(
                     cached_metadata[reuse_key], block_table, slot_mapping
@@ -592,6 +616,8 @@ def build_attn_metadata(
                 )
             if reuse_key is not None and reuse_key not in cached_metadata:
                 cached_metadata[reuse_key] = metadata
+            if q36_regroup is not None and q36_regroup not in cached_metadata:
+                cached_metadata[q36_regroup] = metadata
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache

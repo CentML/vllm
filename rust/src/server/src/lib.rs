@@ -81,6 +81,37 @@ const GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(7200);
 /// connection. 20s matches the gRPC-core default.
 const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+const GRPC_MAX_FRAME_SIZE_ENV: &str = "VLLM_RS_GRPC_MAX_FRAME_SIZE";
+
+fn grpc_max_frame_size() -> Option<u32> {
+    parse_grpc_max_frame_size(std::env::var(GRPC_MAX_FRAME_SIZE_ENV).ok().as_deref())
+}
+
+fn parse_grpc_max_frame_size(value: Option<&str>) -> Option<u32> {
+    let size = value?.trim().parse::<u32>().ok()?;
+    if (16_384..=16_777_215).contains(&size) {
+        Some(size)
+    } else {
+        warn!(size, "ignoring {GRPC_MAX_FRAME_SIZE_ENV} outside 16384..=16777215");
+        None
+    }
+}
+
+#[cfg(test)]
+mod grpc_frame_size_tests {
+    use super::parse_grpc_max_frame_size;
+
+    #[test]
+    fn frame_size_is_validated() {
+        assert_eq!(parse_grpc_max_frame_size(None), None);
+        assert_eq!(parse_grpc_max_frame_size(Some("")), None);
+        assert_eq!(parse_grpc_max_frame_size(Some("1048576")), Some(1_048_576));
+        assert_eq!(parse_grpc_max_frame_size(Some("16384")), Some(16_384));
+        assert_eq!(parse_grpc_max_frame_size(Some("16383")), None);
+        assert_eq!(parse_grpc_max_frame_size(Some("16777216")), None);
+    }
+}
+
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
     shutdown: CancellationToken,
@@ -470,12 +501,15 @@ async fn serve(
         let engine_health = grpc::EngineHealth::subscribe(state.llm());
         let health_monitor =
             grpc::HealthMonitor::register(health_reporter, engine_health, has_engine_core).await;
-        let inference_service =
-            grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
-                .max_decoding_message_size(message_limit);
+
+        let inference_service = grpc::FastDecodeInferenceService::new(
+            grpc::InferenceServiceImpl::new(state.clone()),
+            message_limit,
+        );
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
+            .max_frame_size(grpc_max_frame_size())
             .layer(middleware::request_runtime_layer(state.clone()))
             .add_service(health_service)
             .add_optional_service(control_service)

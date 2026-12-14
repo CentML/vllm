@@ -36,6 +36,7 @@ logger = init_logger(__name__)
 # microbenchmarks
 _TEMPORAL_TILES = 16
 
+_Q36_HC_TILES: tuple[int, int] | None = None
 
 @triton.jit(do_not_specialize=["num_requests"])
 def get_aligned_state_indices_multi_group_kernel(
@@ -99,7 +100,6 @@ def get_aligned_state_indices_multi_group_kernel(
             & valid_state_slot[None, None, :]
         ),
     )
-
 
 @triton.jit
 def _memcpy_u64_tiled(
@@ -182,7 +182,6 @@ def _memcpy_u64_tiled(
             mask = (i + offsets) < tile_end
             data = tl.load(src_u8 + i + offsets, mask=mask)
             tl.store(dst_u8 + i + offsets, data, mask=mask)
-
 
 @triton.jit
 def _copy_mamba_state_block(
@@ -360,7 +359,6 @@ def _copy_mamba_state_block(
         NUM_TILES=TEMPORAL_TILES,
     )
 
-
 @triton.jit(do_not_specialize=["num_reqs"])
 def postprocess_mamba_fused_kernel(
     # Decision inputs (per-request)
@@ -506,7 +504,6 @@ def postprocess_mamba_fused_kernel(
         TEMPORAL_TILES,
     )
 
-
 @triton.jit(do_not_specialize=["num_reqs"])
 def preprocess_mamba_align_fused_kernel(
     idx_mapping_ptr,
@@ -558,7 +555,6 @@ def preprocess_mamba_align_fused_kernel(
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
     should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
-
 
 @triton.jit(do_not_specialize=["num_reqs"])
 def precopy_mamba_align_fused_kernel(
@@ -647,6 +643,93 @@ def precopy_mamba_align_fused_kernel(
         TEMPORAL_TILES,
     )
 
+@triton.jit(do_not_specialize=["num_reqs"])
+def precopy_mamba_align_grouped_kernel(
+    mamba_state_idx_ptr,
+    src_col_ptr,
+    token_bias_ptr,
+    block_table_ptrs_ptr,
+    block_table_stride_req: tl.int64,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_elem_sizes_ptr,
+    state_inner_sizes_ptr,
+    state_conv_widths_ptr,
+    state_group_indices_ptr,
+    state_dim_row_count_ptr,
+    state_dim_row_stride_ptr,
+    idx_mapping_ptr,
+    num_reqs,
+    COPY_BLOCK_SIZE: tl.constexpr,
+    CONV_STATE_DIM_FIRST: tl.constexpr,
+    HAS_IDX_MAPPING: tl.constexpr,
+    ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr,
+    TEMPORAL_TILES: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+
+    group = tl.program_id(0)
+    state_idx = tl.program_id(1)
+    tile_idx = tl.program_id(2)
+    offs = group * GROUP + tl.arange(0, GROUP)
+    live = offs < num_reqs
+    if HAS_IDX_MAPPING:
+        reqs = tl.load(idx_mapping_ptr + offs, mask=live, other=-1)
+        live = live & (reqs >= 0)
+    else:
+        reqs = offs
+    srcs = tl.load(src_col_ptr + reqs, mask=live, other=-1)
+    dsts = tl.load(mamba_state_idx_ptr + reqs, mask=live, other=-1)
+    crossing = live & (srcs >= 0) & (srcs != dsts)
+    if tl.sum(crossing.to(tl.int32), axis=0) == 0:
+        return
+    for r in range(0, GROUP):
+        batch_idx = group * GROUP + r
+        if batch_idx < num_reqs:
+            if HAS_IDX_MAPPING:
+                req_idx = tl.load(idx_mapping_ptr + batch_idx)
+            else:
+                req_idx = batch_idx
+            if req_idx >= 0:
+                src_col = tl.load(src_col_ptr + req_idx)
+                dst_col = tl.load(mamba_state_idx_ptr + req_idx)
+                if src_col >= 0 and src_col != dst_col:
+                    token_bias = tl.load(token_bias_ptr + req_idx)
+                    if ZERO_TEMPORAL_TOKEN_BIAS:
+                        conv_width = tl.load(state_conv_widths_ptr + state_idx)
+                        token_bias = tl.where(conv_width > 0, token_bias, 0)
+                    _copy_mamba_state_block(
+                        state_idx,
+                        req_idx,
+                        src_col,
+                        dst_col,
+                        token_bias,
+                        block_table_ptrs_ptr,
+                        block_table_stride_req,
+                        state_base_addrs_ptr,
+                        state_block_strides_ptr,
+                        state_elem_sizes_ptr,
+                        state_inner_sizes_ptr,
+                        state_conv_widths_ptr,
+                        state_group_indices_ptr,
+                        state_dim_row_count_ptr,
+                        state_dim_row_stride_ptr,
+                        tile_idx,
+                        COPY_BLOCK_SIZE,
+                        CONV_STATE_DIM_FIRST,
+                        TEMPORAL_TILES,
+                    )
+
+_Q36_PRECOPY_GROUP: int | None = None
+
+def _q36_precopy_group() -> int:
+    global _Q36_PRECOPY_GROUP
+    if _Q36_PRECOPY_GROUP is None:
+        from vllm.q36 import flags_gdn as _FG
+
+        g = int(_FG.GDN_PRECOPY_GROUP.get())
+        _Q36_PRECOPY_GROUP = triton.next_power_of_2(g) if g > 1 else 0
+    return _Q36_PRECOPY_GROUP
 
 def _get_mamba_spec_for_layer(
     kv_cache_group: KVCacheGroup, layer_name: str
@@ -654,7 +737,6 @@ def _get_mamba_spec_for_layer(
     kv_cache_spec = kv_cache_group.kv_cache_specs[layer_name]
     assert isinstance(kv_cache_spec, MambaSpec)
     return kv_cache_spec
-
 
 def get_mamba_group_ids(mamba_groups: dict[MambaSpec, list[int]]) -> list[int]:
     """Return the sorted group ids of all mamba groups, without duplicates.
@@ -665,7 +747,6 @@ def get_mamba_group_ids(mamba_groups: dict[MambaSpec, list[int]]) -> list[int]:
     return sorted(
         {group_id for group_ids in mamba_groups.values() for group_id in group_ids}
     )
-
 
 def get_mamba_group_params(
     kv_cache_config: KVCacheConfig, mamba_group_ids: list[int]
@@ -680,7 +761,6 @@ def get_mamba_group_params(
     )
     return groups[0].block_size, params[0].num_speculative_blocks
 
-
 def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int]]:
     """Return a mapping from each distinct MambaSpec to its sorted group_ids."""
     mamba_groups: dict[MambaSpec, set[int]] = {}
@@ -692,7 +772,6 @@ def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int
             mamba_groups.setdefault(mamba_spec, set()).add(i)
     assert len(mamba_groups) > 0, "no mamba layers in the model"
     return {spec: sorted(ids) for spec, ids in mamba_groups.items()}
-
 
 def validate_mamba_state_copy_funcs(
     mamba_groups: dict[MambaSpec, list[int]],
@@ -708,7 +787,6 @@ def validate_mamba_state_copy_funcs(
             f"but provides {len(state_copy_funcs)} state copy funcs; expected "
             "a non-empty copyable prefix"
         )
-
 
 def _get_mamba_gpu_state_copy_funcs(
     spec: MambaSpec,
@@ -730,7 +808,6 @@ def _get_mamba_gpu_state_copy_funcs(
         # The rings and their trackers move together between block columns.
         state_copy_funcs += (get_temporal_copy_spec,) * 4
     return state_copy_funcs
-
 
 @dataclasses.dataclass(slots=True)
 class MambaSpecDecodeGPUContext:
@@ -1152,7 +1229,47 @@ class MambaSpecDecodeGPUContext:
         if num_reqs == 0 or not self.is_initialized:
             return
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+
+        global _Q36_HC_TILES
+        tiles = _TEMPORAL_TILES
+        hc = _Q36_HC_TILES
+        if hc is None:
+            from vllm.q36 import flags_highconc as _HC
+
+            n = int(_HC.PRECOPY_TILES.get())
+            sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count if n else 0
+            hc = _Q36_HC_TILES = (n, 8 * sms)
+        if hc[0] > 0 and num_reqs * total_states >= hc[1]:
+            tiles = hc[0]
+        grid = (num_reqs, total_states, tiles)
+
+        grp = _q36_precopy_group()
+        if grp and num_reqs > 1:
+            precopy_mamba_align_grouped_kernel[(triton.cdiv(num_reqs, grp), total_states, tiles)](
+                state_idx_gpu,
+                src_col_gpu,
+                token_bias_gpu,
+                self.block_table_ptrs,
+                self.block_table_stride_req,
+                self.state_base_addrs,
+                self.state_block_strides,
+                self.state_elem_sizes,
+                self.state_inner_sizes,
+                self.state_conv_widths,
+                self.state_group_indices,
+                self.state_dim_row_count,
+                self.state_dim_row_stride,
+                idx_mapping,
+                num_reqs,
+                COPY_BLOCK_SIZE=1024,
+                CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+                HAS_IDX_MAPPING=idx_mapping is not None,
+                ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
+                TEMPORAL_TILES=tiles,
+                GROUP=grp,
+            )
+            return
+
         precopy_mamba_align_fused_kernel[grid](
             state_idx_gpu,
             src_col_gpu,
@@ -1173,7 +1290,7 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
+            TEMPORAL_TILES=tiles,
         )
 
     def run_fused_postprocess_align(

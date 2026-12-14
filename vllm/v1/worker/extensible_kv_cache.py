@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.device_allocator.alloc_conf import (
     EXPANDABLE_SEGMENTS,
@@ -81,7 +82,6 @@ KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 2
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
 
-
 class ExtensibleKVCache:
     """Growable backing allocation for the KV cache.
 
@@ -139,6 +139,33 @@ class ExtensibleKVCache:
             ],
             export_handle_types=export_handle_types,
         )
+
+        if envs.VLLM_Q36_ATTN_DIE_LOCAL_KV:
+            from vllm.q36.attention_kv.die_local import setup_memory
+
+            block_sizes = [
+                g.block_size
+                for g in kv_cache_config.kv_cache_groups
+                if any(hasattr(sp, "num_kv_heads") for sp in g.kv_cache_specs.values())
+            ]
+            setup_memory(self, max(block_sizes) if block_sizes else 0)
+        if envs.VLLM_Q36_ATTN_K8V4 == "dual":
+            from vllm.q36.attention_kv.model_hooks import allocate_side_pools
+
+            block_size = max(
+                (
+                    g.block_size
+                    for g in kv_cache_config.kv_cache_groups
+                    if any(hasattr(sp, "num_kv_heads") for sp in g.kv_cache_specs.values())
+                ),
+                default=0,
+            )
+            allocate_side_pools(self.capacity_blocks * (block_size // 128), device)
+        if envs.VLLM_Q36_ATTN_K8V4 == "single":
+
+            from vllm.q36.attention_kv.k8v4 import allocate as allocate_k8v4_scratch
+
+            allocate_k8v4_scratch(device)
 
     def _segments(
         self, tensors: list[KVCacheTensor], layout: KVCacheLayout
@@ -430,7 +457,6 @@ class ExtensibleKVCache:
         self.buffer.free()
         self.num_committed_blocks = 0
 
-
 def registers_kv_cache_memory(vllm_config: "VllmConfig") -> bool:
     """Whether a KV connector registers the committed KV cache for RDMA, which
     needs each segment backed by one physical chunk."""
@@ -439,7 +465,6 @@ def registers_kv_cache_memory(vllm_config: "VllmConfig") -> bool:
         kv_transfer_config is not None
         and kv_transfer_config.registers_kv_cache_memory()
     )
-
 
 def kv_cache_export_handle_types(vllm_config: "VllmConfig") -> int:
     """Handle types other processes import the KV cache through, for
@@ -454,7 +479,6 @@ def kv_cache_export_handle_types(vllm_config: "VllmConfig") -> int:
     if KVCacheAccess.EXPORTS_FABRIC in access:
         handle_types |= MEM_HANDLE_TYPE_FABRIC
     return handle_types
-
 
 def pad_kv_cache_segments(
     kv_cache_config: KVCacheConfig,
@@ -508,7 +532,6 @@ def pad_kv_cache_segments(
     ]
     return padded
 
-
 def num_committable_kv_blocks(runner: "GPUModelRunner") -> int:
     """Blocks warmup may address: all of them, or, for an extensible cache,
     the count agreed across ranks so that every rank warms up the same shapes."""
@@ -517,13 +540,11 @@ def num_committable_kv_blocks(runner: "GPUModelRunner") -> int:
         return kv_cache.warmup_committable_blocks
     return runner.kv_cache_config.num_blocks
 
-
 def ensure_kv_cache_blocks(runner: "GPUModelRunner", num_blocks: int) -> None:
     """Commit enough of an extensible KV cache to address num_blocks."""
     kv_cache = getattr(runner, "extensible_kv_cache", None)
     if kv_cache is not None:
         kv_cache.commit(num_blocks)
-
 
 def extend_kv_cache(
     runner: "GPUModelRunner", kv_cache_config: KVCacheConfig, num_blocks: int
@@ -624,7 +645,6 @@ def extend_kv_cache(
         runner.vllm_config, runner.kv_caches_by_layer
     )
 
-
 def measure_kv_cache_bytes(
     *,
     init_free_memory: int,
@@ -652,7 +672,6 @@ def measure_kv_cache_bytes(
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
     return max(available, 0)
-
 
 def measure_kv_cache_blocks(
     kv_cache: ExtensibleKVCache,
@@ -743,12 +762,10 @@ def measure_kv_cache_blocks(
     )
     return num_blocks
 
-
 # A layerwise weight update holds a layer's checkpoint-format copy while weight
 # processing (format conversion, padding, shuffles) allocates around as much
 # again, or twice that, before the result is copied into place.
 WEIGHT_UPDATE_PEAK_LAYER_FACTOR = 3
-
 
 @contextmanager
 def kv_cache_lent_for_weight_update(
@@ -789,7 +806,6 @@ def kv_cache_lent_for_weight_update(
                 get_kv_transfer_group().restore_kv_caches()
         if torch_memory_limit is not None:
             kv_cache.set_torch_memory_limit(torch_memory_limit)
-
 
 def _release_for_weight_update(
     kv_cache: ExtensibleKVCache,

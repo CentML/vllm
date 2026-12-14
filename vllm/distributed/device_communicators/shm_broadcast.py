@@ -77,15 +77,12 @@ SHM_READER_RECHECK_INTERVAL_MS = 5000
 # is polled, so a reader that never goes idle would grow without bound.
 SHM_NOTIFY_POLL_INTERVAL_S = 2.0
 
-
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
-
 
 # Memory fence for cross-process shared memory visibility.
 # Required for correct producer-consumer synchronization when using
 # shared memory without locks.
 _memory_fence_lock = threading.Lock()
-
 
 def memory_fence():
     """Full memory barrier for shared memory synchronization.
@@ -106,10 +103,8 @@ def memory_fence():
     with _memory_fence_lock:
         pass
 
-
 def to_bytes_big(value: int, size: int) -> bytes:
     return value.to_bytes(size, byteorder="big")
-
 
 LONG_WAIT_TIME_LOG_MSG = (
     "No available shared memory broadcast block found "
@@ -118,7 +113,6 @@ LONG_WAIT_TIME_LOG_MSG = (
     "time-consuming work (e.g. compilation, "
     "weight/kv cache quantization)."
 )
-
 
 class SpinCondition:
     """This class implements an interface similar to a threading.Condition. It
@@ -238,9 +232,7 @@ class SpinCondition:
         assert not self.is_reader, "Only writers can notify"
         self.local_notify_socket.send(b"\x00")
 
-
 SHM_PATH = "/dev/shm"
-
 
 def check_shm_free_space(
     required_bytes: int,
@@ -275,7 +267,6 @@ def check_shm_free_space(
         required_bytes,
         allocation_name,
     )
-
 
 class ShmRingBuffer:
     def __init__(
@@ -415,7 +406,6 @@ class ShmRingBuffer:
         with self.shared_memory.buf[start:end] as buf:
             yield buf
 
-
 def _rebuild_tensor(buf: Any, shape: tuple[int, ...], dtype_str: str) -> torch.Tensor:
     """Rebuild a tensor from an out-of-band pickle buffer.
 
@@ -443,7 +433,6 @@ def _rebuild_tensor(buf: Any, shape: tuple[int, ...], dtype_str: str) -> torch.T
         assert 0 in shape
         return torch.empty(shape, dtype=dtype)
     return torch.frombuffer(raw, dtype=torch.uint8).view(dtype).view(shape)
-
 
 def _reduce_tensor(tensor: torch.Tensor):
     """Reduce a CPU tensor to a `PickleBuffer` for out-of-band pickling.
@@ -476,7 +465,6 @@ def _reduce_tensor(tensor: torch.Tensor):
     # Fall back to torch's default (copying) reduction.
     return tensor.__reduce_ex__(pickle.HIGHEST_PROTOCOL)
 
-
 @dataclass(slots=True)
 class Handle:
     local_reader_ranks: list[int] = field(default_factory=list)
@@ -488,12 +476,10 @@ class Handle:
     remote_addr_ipv6: bool = False
     tensor_arena_handle: tuple[int, int, int, str] | None = None
 
-
 def _close_zmq(context: zmq.Context, sockets: list[zmq.Socket]) -> None:
     for socket in sockets:
         socket.close(linger=0)
     context.term()
-
 
 class MessageQueue:
     def __init__(
@@ -664,9 +650,16 @@ class MessageQueue:
 
             self.remote_socket = None
             assert isinstance(handle.local_notify_addr, str)
+
+            from vllm.q36.flags_r6_burst import MQ_BUSY_S as _r6_mq_busy
+
+            _r6_busy = float(_r6_mq_busy.get() or 0.0)
             self._spin_condition = SpinCondition(
-                is_reader=True, context=context, notify_address=handle.local_notify_addr
+                is_reader=True, context=context, notify_address=handle.local_notify_addr,
+                **({"busy_loop_s": _r6_busy} if _r6_busy > 0 else {}),
             )
+            if _r6_busy > 0:
+                logger.info("q36 r6 MQ reader busy loop %.6g s (VLLM_Q36_R6_BURST_MQ_BUSY_S)", _r6_busy)
         else:
             self.buffer = None
             self.current_idx = -1

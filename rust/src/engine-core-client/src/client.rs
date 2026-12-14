@@ -26,7 +26,7 @@ use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;
 use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
-use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
+use crate::runtime::{ClientRuntime, build_client_runtime};
 use crate::transport::{self, ConnectedEngine};
 
 mod health;
@@ -334,7 +334,7 @@ pub struct EngineCoreClient {
     profile_active: Mutex<bool>,
 
     /// Runtime used to send messages to the engine and drive all background tasks.
-    runtime: BackgroundShutdownRuntime,
+    runtime: ClientRuntime,
     // Background tasks
     output_task: AbortOnDropHandle<()>,
     input_watch_task: AbortOnDropHandle<()>,
@@ -357,7 +357,7 @@ impl EngineCoreClient {
     /// sockets and waits for the expected engine registration frames.
     pub async fn connect(config: EngineCoreClientConfig) -> Result<Self> {
         config.validate()?;
-        let runtime = build_zmq_runtime();
+        let runtime = build_client_runtime();
         let handle = runtime.handle().clone();
         let connect_task =
             AbortOnDropHandle::new(handle.spawn(Self::connect_on_runtime(config, runtime)));
@@ -366,7 +366,7 @@ impl EngineCoreClient {
 
     async fn connect_on_runtime(
         config: EngineCoreClientConfig,
-        runtime: BackgroundShutdownRuntime,
+        runtime: ClientRuntime,
     ) -> Result<Self> {
         let connected = match &config.transport_mode {
             TransportMode::HandshakeOwner {
@@ -433,7 +433,7 @@ impl EngineCoreClient {
     async fn from_connected(
         config: EngineCoreClientConfig,
         connected: transport::ConnectedTransport,
-        runtime: BackgroundShutdownRuntime,
+        runtime: ClientRuntime,
     ) -> Result<Self> {
         validate_lora_capabilities(&connected.engines)?;
         let prompt_block_hasher = prompt_block_hasher(&connected.engines);
@@ -797,10 +797,19 @@ impl EngineCoreClient {
     ) -> Result<EngineCoreOutputStream> {
         req.client_index = self.config.client_index;
         req.validate()?;
+        let traced = crate::ingress_trace::enabled();
+        if traced {
+            let trace_id = req.external_req_id.as_deref().unwrap_or(&req.request_id);
+            crate::ingress_trace::record(trace_id, "sub");
+        }
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
         {
             req.block_hashes = hasher.hash_request(&req);
+            if traced {
+                let trace_id = req.external_req_id.as_deref().unwrap_or(&req.request_id);
+                crate::ingress_trace::record(trace_id, "hash");
+            }
         }
         trace!(
             request_id = %req.request_id,

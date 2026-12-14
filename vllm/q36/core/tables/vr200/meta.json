@@ -1,0 +1,14 @@
+{
+ "built": "2026-12-10T11:52:44Z",
+ "digest": "4bd213849f5188d5",
+ "flashinfer_entries": 23,
+ "flashinfer_envs": [
+  "fc237f383bbc4f60"
+ ],
+ "q36": {
+  "dense_large_NVIDIA_Graphics_Device_212sm_pdl1_65b486583c0d.json": 185,
+  "dense_lowb_NVIDIA_Graphics_Device_212sm_pdl1_m2_565d1a5c92ad.json": 15,
+  "dense_tactics_NVIDIA_Graphics_Device_212sm_v1.json": 30,
+  "moe_tactics_NVIDIA_Graphics_Device_212sm_v2.json": 2
+ }
+}

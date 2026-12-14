@@ -5,6 +5,7 @@
 
 mod control;
 mod convert;
+mod fast_decode;
 mod health;
 mod inference;
 mod kv_events;
@@ -14,6 +15,7 @@ mod media;
 pub use vllm_proto as pb;
 
 pub(crate) use control::ControlGrpcService;
+pub(crate) use fast_decode::FastDecodeInferenceService;
 pub use control::ControlServiceImpl;
 pub(crate) use health::{EngineHealth, HealthMonitor};
 pub(crate) use inference::InferenceGrpcService;

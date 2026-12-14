@@ -433,7 +433,12 @@ impl ClientInner {
         stream: EngineCoreOutputStream,
     ) -> Result<EngineCoreOutputStream> {
         let aux_frames = payload.extract_aux_frames(self.msgpack_zero_copy_threshold);
+        let trace_id = crate::ingress_trace::enabled()
+            .then(|| payload.external_req_id.clone().unwrap_or_else(|| payload.request_id.clone()));
         let payload = Bytes::from(encode_msgpack(&payload)?);
+        if let Some(trace_id) = &trace_id {
+            crate::ingress_trace::record(trace_id, "enc");
+        }
         let mut input_send = self.input_send.clone();
         let engine_id = engine_id.clone();
 
@@ -441,6 +446,9 @@ impl ClientInner {
             .spawn(async move {
                 // If the caller cancels, dropping the stream must enqueue Abort
                 // after Add, not while this detached send is still pending.
+                if let Some(trace_id) = &trace_id {
+                    crate::ingress_trace::record(trace_id, "spw");
+                }
                 transport::send_message(
                     &mut input_send,
                     &engine_id,
@@ -449,6 +457,9 @@ impl ClientInner {
                     aux_frames,
                 )
                 .await?;
+                if let Some(trace_id) = &trace_id {
+                    crate::ingress_trace::record(trace_id, "zq");
+                }
                 Ok(stream)
             })
             .await?

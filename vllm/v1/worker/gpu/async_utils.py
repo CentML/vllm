@@ -11,6 +11,7 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
+from vllm.q36.host_runtime import event_wait as _q36_event_wait
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -25,7 +26,6 @@ if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-
 @dataclass(frozen=True, slots=True)
 class StepTimingSample:
     forward_ms: float
@@ -34,10 +34,8 @@ class StepTimingSample:
     num_reqs: int
     full_cudagraph: bool
 
-
 def _timing_event() -> torch.Event:
     return torch.Event(enable_timing=True)
-
 
 @dataclass(slots=True)
 class StepTimingEvents:
@@ -45,7 +43,6 @@ class StepTimingEvents:
     forward_end: torch.Event = field(default_factory=_timing_event)
     drafter_start: torch.Event = field(default_factory=_timing_event)
     drafter_end: torch.Event = field(default_factory=_timing_event)
-
 
 class StepTimingCollector:
     """Times the steps run inside `collect`; record calls no-op outside it.
@@ -113,7 +110,6 @@ class StepTimingCollector:
             self._timed.append((self._step, self._batch))
             self._step = None
 
-
 class AsyncOutput(AsyncModelRunnerOutput):
     def __init__(
         self,
@@ -139,8 +135,16 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+
+        slot = _r6_out_slot() if _R6_OUT_RING else None
+        self._r6_slot = slot
+        if slot is not None:
+            self.copy_event = slot.event
+            _to_np = slot.to_np
+        else:
+            _to_np = _r6_stock_to_np
+
+            self.copy_event = _q36_make_copy_event()
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -150,7 +154,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
 
-            self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
+            self.sampled_token_ids = _to_np("sampled", sampler_output.sampled_token_ids)
             self.logprobs_tensors: LogprobsTensors | None = None
             if sampler_output.logprobs_tensors is not None:
                 self.logprobs_tensors = (
@@ -159,14 +163,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.num_nans: np.ndarray | None = None
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
-            self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+            self.num_sampled_tokens_np = _to_np("num_sampled", num_sampled_tokens)
             self.num_drafted_tokens_per_req_np = (
-                async_copy_to_np(num_drafted_tokens_per_req)
+                _to_np("num_drafted", num_drafted_tokens_per_req)
                 if num_drafted_tokens_per_req is not None
                 else None
             )
             self.num_verified_tokens_per_req_np = (
-                async_copy_to_np(num_verified_tokens_per_req)
+                _to_np("num_verified", num_verified_tokens_per_req)
                 if num_verified_tokens_per_req is not None
                 else None
             )
@@ -199,7 +203,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         try:
-            self.copy_event.synchronize()
+            _q36_wait_copy_event(self.copy_event)
         finally:
             if self.take_kv_transfer_results is not None:
                 # Include transfers that finished while the GPU ran this step.
@@ -256,12 +260,16 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 f"Mask: {mask.cpu().tolist()}"
             )
 
+        slot = self.__dict__.get("_r6_slot")
+        if slot is not None:
+            self._r6_slot = None
+            slot.free = True
+
         return self.model_runner_output
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
-
 
 class AsyncPoolingOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -310,10 +318,70 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
 
+def _q36_make_copy_event() -> torch.Event:
+
+    if _q36_event_wait.enabled():
+        return _q36_event_wait.make_event()
+    return torch.Event(blocking=True)
+
+def _q36_wait_copy_event(event: torch.Event) -> None:
+    if _q36_event_wait.enabled():
+        _q36_event_wait.wait(event)
+    else:
+        event.synchronize()
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     return x.to("cpu", non_blocking=True, copy=True).numpy()
 
+from vllm.q36 import flags_r6_prefill as _r6pf  # noqa: E402
+
+_R6_OUT_RING = bool(_r6pf.R6_PREFILL_OUT_RING)
+_R6_RING_SLOTS = 8
+
+def _r6_stock_to_np(name: str, x: torch.Tensor) -> np.ndarray:
+    return async_copy_to_np(x)
+
+class _R6OutSlot:
+
+    __slots__ = ("bufs", "event", "free")
+
+    def __init__(self) -> None:
+        self.bufs: dict[str, torch.Tensor] = {}
+        self.event = _q36_make_copy_event()
+        self.free = True
+
+    def to_np(self, name: str, x: torch.Tensor) -> np.ndarray:
+
+        n = x.numel()
+        buf = self.bufs.get(name)
+        if buf is None or buf.dtype != x.dtype or buf.numel() < n:
+            buf = self.bufs[name] = torch.empty(max(n, 256), dtype=x.dtype, pin_memory=True)
+        dst = buf[:n].view(x.shape)
+        dst.copy_(x, non_blocking=True)
+        return dst.numpy()
+
+_R6_RING: list[_R6OutSlot] = []
+_R6_NEXT = [0]
+_R6_STATS = {"ring": 0, "busy": 0, "capturing": 0}
+
+def _r6_out_slot() -> _R6OutSlot | None:
+
+    if torch.cuda.is_current_stream_capturing():
+        _R6_STATS["capturing"] += 1
+        return None
+    if not _R6_RING:
+        _R6_RING.extend(_R6OutSlot() for _ in range(_R6_RING_SLOTS))
+    n = len(_R6_RING)
+    for _ in range(n):
+        i = _R6_NEXT[0]
+        _R6_NEXT[0] = (i + 1) % n
+        slot = _R6_RING[i]
+        if slot.free:
+            slot.free = False
+            _R6_STATS["ring"] += 1
+            return slot
+    _R6_STATS["busy"] += 1
+    return None
 
 def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
     """Create a stream for non_blocking D2H copies.
@@ -326,7 +394,6 @@ def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
     from vllm.v1.conf_compute_utils import new_external_d2h_stream
 
     return new_external_d2h_stream(device)
-
 
 @contextlib.contextmanager
 def stream(to_stream: torch.Stream, from_stream: torch.Stream):

@@ -12,6 +12,7 @@ use tonic::{Request, Response, Status};
 use tracing::{Span, info, info_span, warn};
 use tracing_futures::Instrument as _;
 use uuid::Uuid;
+use vllm_engine_core_client::ingress_trace::{self, DecodeStamps, EarlyStamps};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::current_unix_timestamp_secs;
 use vllm_text::{
@@ -107,13 +108,25 @@ impl InferenceServiceImpl {
         data_parallel_rank: Option<u32>,
         stream: bool,
         rpc: &'static str,
+        early_stamps: Option<EarlyStamps>,
+        decode_stamps: Option<DecodeStamps>,
     ) -> Result<PreparedGrpcRequest, Status> {
         let started_at = Instant::now();
         let arrival_time = current_unix_timestamp_secs();
+        let handler_us = early_stamps.map(|_| ingress_trace::now_us());
         if proto_request.request_id.is_empty() {
             proto_request.request_id = Uuid::new_v4().to_string();
         }
         let request_id = proto_request.request_id.clone();
+        if let (Some(stamps), Some(handler_us)) = (early_stamps, handler_us) {
+            ingress_trace::record_at(&request_id, "h2", stamps.h2_us);
+            ingress_trace::record_at(&request_id, "task", stamps.task_us);
+            ingress_trace::record_at(&request_id, "hdl", handler_us);
+            if let Some(decode) = decode_stamps {
+                ingress_trace::record_at(&request_id, "dec0", decode.dec0_us);
+                ingress_trace::record_at(&request_id, "dec1", decode.dec1_us);
+            }
+        }
         let model = if proto_request.model.is_empty() {
             self.state.primary_model_name().to_string()
         } else {
@@ -169,6 +182,9 @@ impl InferenceServiceImpl {
                 text_request.mm_features = mm_features;
             }
             apply_encoder_cache_placeholders(&mut text_request);
+            if early_stamps.is_some() {
+                ingress_trace::record(&request_id, "conv");
+            }
 
             Ok(text_request)
         }
@@ -222,13 +238,25 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<pb::GenerateResponse>, Status> {
         let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
+        let early_stamps = request.extensions().get::<EarlyStamps>().copied();
+        let decode_stamps =
+            early_stamps.and_then(|_| request.extensions().get::<DecodeStamps>().copied());
         let proto_req = request.into_inner();
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
             text_request,
             request_span,
             started_at,
-        } = self.prepare_request(proto_req, data_parallel_rank, false, "Generate").await?;
+        } = self
+            .prepare_request(
+                proto_req,
+                data_parallel_rank,
+                false,
+                "Generate",
+                early_stamps,
+                decode_stamps,
+            )
+            .await?;
 
         let stream = self
             .state
@@ -289,6 +317,9 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStreamStream>, Status> {
         let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
+        let early_stamps = request.extensions().get::<EarlyStamps>().copied();
+        let decode_stamps =
+            early_stamps.and_then(|_| request.extensions().get::<DecodeStamps>().copied());
         let proto_req = request.into_inner();
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
@@ -296,8 +327,16 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             request_span,
             started_at,
         } = self
-            .prepare_request(proto_req, data_parallel_rank, true, "GenerateStream")
+            .prepare_request(
+                proto_req,
+                data_parallel_rank,
+                true,
+                "GenerateStream",
+                early_stamps,
+                decode_stamps,
+            )
             .await?;
+        let trace_id = early_stamps.map(|_| text_request.request_id.clone());
 
         let stream = self
             .state
@@ -307,6 +346,9 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
+        if let Some(trace_id) = &trace_id {
+            ingress_trace::record(trace_id, "ret");
+        }
 
         let response_stream =
             generate_stream_responses(stream, response_opts, request_span.clone(), started_at)

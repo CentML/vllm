@@ -10,6 +10,7 @@ from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
+Q36_TEXT_ROPE_MARK = True
 
 class RopeState:
     """State for multi-dimensional (M-RoPE) positions.
@@ -55,6 +56,14 @@ class RopeState:
 
         self.prefill_delta = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
 
+        from vllm.q36 import flags_mixed_graphs as _q36_fg
+
+        self._q36_text = (
+            UvaBackedTensor(max_num_reqs, dtype=torch.int32)
+            if _q36_fg.MIXED_TEXT_ROPE
+            else None
+        )
+
     def init_prefill_positions(
         self,
         req_idx: int,
@@ -69,6 +78,14 @@ class RopeState:
         prompt whose multimodal inputs never reached this instance. It is only
         applied when `mm_features` is empty.
         """
+
+        if self._q36_text is not None:
+            text_only = Q36_TEXT_ROPE_MARK and not mm_features and position_delta is None
+            self._q36_text.np[req_idx] = 1 if text_only else 0
+            if text_only:
+                self.prefill_delta.np[req_idx] = 0
+                return
+
         mrope_model = cast(SupportsMRoPE, model)
         prefill_positions, delta = mrope_model.get_mrope_input_positions(
             prefill_token_ids, mm_features
@@ -90,6 +107,8 @@ class RopeState:
     def apply_staged_writes(self) -> None:
         self.prefill_positions.apply_write()
         self.prefill_delta.copy_to_uva()
+        if self._q36_text is not None:
+            self._q36_text.copy_to_uva()
 
     def get_prefill_delta(self, req_idx: int) -> int:
         return int(self.prefill_delta.np[req_idx])
@@ -122,6 +141,25 @@ class RopeState:
     ) -> None:
         """Prepare M-RoPE positions from global token indices in batch order."""
         num_reqs = idx_mapping.shape[0]
+
+        if self._q36_text is not None:
+            _q36_prepare_rope_positions_kernel[(num_reqs,)](
+                self.positions,
+                self.positions.stride(0),
+                self.prefill_positions.gpu,
+                self.num_dims * self.max_model_len,
+                self.max_model_len,
+                self.prefill_delta.gpu,
+                idx_mapping,
+                query_start_loc,
+                prefill_lens,
+                input_positions,
+                self._q36_text.gpu,
+                BLOCK_SIZE=1024,
+                NUM_DIMS=self.num_dims,
+            )
+            return
+
         _prepare_rope_positions_kernel[(num_reqs,)](
             self.positions,
             self.positions.stride(0),
@@ -136,7 +174,6 @@ class RopeState:
             BLOCK_SIZE=1024,
             NUM_DIMS=self.num_dims,
         )
-
 
 def get_rope_state(
     model_config: ModelConfig,
@@ -158,7 +195,6 @@ def get_rope_state(
         max_model_len=max_model_len,
         device=device,
     )
-
 
 @triton.jit
 def _prepare_rope_positions_kernel(
@@ -211,3 +247,59 @@ def _prepare_rope_positions_kernel(
                 pos,
                 mask=mask,
             )
+
+@triton.jit
+def _q36_prepare_rope_positions_kernel(
+    positions_ptr,
+    positions_stride,
+    prefill_positions_ptr,
+    prefill_positions_stride0,
+    prefill_positions_stride1,
+    prefill_delta_ptr,
+    idx_mapping_ptr,
+    query_start_loc_ptr,
+    prefill_lens_ptr,
+    input_positions_ptr,
+    text_only_ptr,
+    BLOCK_SIZE: tl.constexpr,
+    NUM_DIMS: tl.constexpr,
+):
+    batch_idx = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
+
+    prefill_len = tl.load(prefill_lens_ptr + req_state_idx)
+
+    query_start = tl.load(query_start_loc_ptr + batch_idx)
+    query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
+    query_len = query_end - query_start
+    start = tl.load(input_positions_ptr + query_start, mask=query_len > 0, other=0)
+    is_prefill = start < prefill_len
+
+    is_prefill = is_prefill & (tl.load(text_only_ptr + req_state_idx) == 0)
+
+    delta = tl.load(prefill_delta_ptr + req_state_idx)
+
+    for i in range(0, query_len, BLOCK_SIZE):
+        block = i + tl.arange(0, BLOCK_SIZE)
+        mask = block < query_len
+        orig_pos = tl.load(
+            input_positions_ptr + query_start + block, mask=mask, other=0
+        )
+
+        for j in tl.static_range(NUM_DIMS):
+            if is_prefill:
+                pos = tl.load(
+                    prefill_positions_ptr
+                    + req_state_idx * prefill_positions_stride0
+                    + j * prefill_positions_stride1
+                    + orig_pos,
+                    mask=mask,
+                ).to(tl.int64)
+            else:
+                pos = orig_pos + delta
+            tl.store(
+                positions_ptr + j * positions_stride + query_start + block,
+                pos,
+                mask=mask,
+            )
+

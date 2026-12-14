@@ -20,9 +20,10 @@ from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
-
 class AutoRegressiveSpeculator(DraftModelSpeculator):
     """Shared CUDA graph and decode loop for autoregressive speculators."""
+
+    _q36_tail_ok: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -183,25 +184,42 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             decode_batch_sync, num_batch_tokens = self._build_uniform_batch_dp_sync(
                 dp_sync_state, num_reqs
             )
-        decode_batch_desc, decode_batch_sync = dispatch_cg_and_sync_dp(
-            self.decode_cudagraph_manager,
-            num_reqs,
-            num_batch_tokens,
-            uniform_token_count=1,
-            dp_size=self.dp_size,
-            dp_rank=self.dp_rank,
-            need_eager=is_profile,
-            dp_sync_state=decode_batch_sync,
-            parallel_config=self.vllm_config.parallel_config,
-        )
+
+        q36_desc = getattr(self, "_q36_dl_desc", None)
+        self._q36_dl_desc = None
+        if q36_desc is not None and dp_sync_state is None and q36_desc[0] == (num_reqs, is_profile):
+            decode_batch_desc, decode_batch_sync = q36_desc[1], None
+        else:
+            decode_batch_desc, decode_batch_sync = dispatch_cg_and_sync_dp(
+                self.decode_cudagraph_manager,
+                num_reqs,
+                num_batch_tokens,
+                uniform_token_count=1,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+                need_eager=is_profile,
+                dp_sync_state=decode_batch_sync,
+                parallel_config=self.vllm_config.parallel_config,
+            )
         if self.decode_cudagraph_manager is not None:
             decode_batch_desc = self.decode_cudagraph_manager.specialize_spec_tokens(
                 decode_batch_desc, num_speculative_steps
             )
 
-        self._prepare_decode_inputs(
-            input_batch, num_rejected, num_reqs, skip_attn, decode_batch_desc
-        )
+        from vllm.q36.mtp_tail2 import fold as _q36_fold
+
+        q36_dl = not skip_attn and _q36_fold.dl_ok(self)
+        if q36_dl:
+            n_dec = int(decode_batch_desc.num_reqs or decode_batch_desc.num_tokens or num_reqs)
+            if not getattr(self, "_q36_dl_begun", False) or n_dec > getattr(self, "_q36_dl_pad", 0):
+                self._q36_dl_begun = False
+                _q36_fold.dl_meta(self, input_batch, num_rejected, num_reqs)
+        elif _q36_fold.transition_ok(self):
+            _q36_fold.transition(self, input_batch, num_rejected, num_reqs, num_speculative_steps)
+        else:
+            self._prepare_decode_inputs(
+                input_batch, num_rejected, num_reqs, skip_attn, decode_batch_desc
+            )
 
         num_tokens_across_dp = (
             decode_batch_sync.num_tokens_across_dp
@@ -215,14 +233,26 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             if self.supports_decode_metadata_update
             else self._multi_step_decode
         )
-        multi_step_decode_fn(
-            num_reqs,
-            skip_attn,
-            decode_batch_desc,
-            num_tokens_across_dp,
-            seq_lens_cpu_upper_bound,
-            num_speculative_steps,
+        self._q36_dl_live = q36_dl
+
+        self._q36_dl_stored = bool(
+            q36_dl
+            and self._q36_tail_ok
+            and getattr(self, "_q36_req_drafts", None) is not None
+            and num_speculative_steps == self.draft_tokens.shape[1]
         )
+        try:
+            multi_step_decode_fn(
+                num_reqs,
+                skip_attn,
+                decode_batch_desc,
+                num_tokens_across_dp,
+                seq_lens_cpu_upper_bound,
+                num_speculative_steps,
+            )
+        finally:
+            self._q36_dl_live = False
+            self._q36_dl_begun = False
         self.on_multi_step_decode_end(num_reqs)
 
     def _multi_step_decode(
@@ -284,14 +314,34 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_speculative_steps: int,
     ) -> None:
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            self._map_kernel_block_tables()
+
+            from vllm.q36.flags_decode_step import mtp_tail_flags
+
+            if getattr(self, "_q36_dl_begun", False) and getattr(self, "_q36_dl_live", False):
+                pass
+            elif mtp_tail_flags()[3]:
+                self._map_kernel_block_tables(
+                    num_rows=batch_desc.num_reqs or batch_desc.num_tokens
+                )
+            else:
+                self._map_kernel_block_tables()
             assert self.decode_cudagraph_manager is not None
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+            self._q36_t3_ready = False
             return
 
         attn_metadata = None
         slot_mappings_by_layer = None
-        if not skip_attn:
+        if not skip_attn and getattr(self, "_q36_dl_live", False):
+
+            attn_metadata = self._build_uniform_attn_metadata(
+                batch_desc=batch_desc,
+                num_reqs=num_reqs,
+                num_query_per_req=1,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=1,
+            )
+        elif not skip_attn:
             slot_mappings = self.block_tables.compute_slot_mappings(
                 self.idx_mapping[:num_reqs],
                 self.input_buffers.query_start_loc[: num_reqs + 1],
@@ -329,11 +379,88 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
+
+        from vllm.q36.mtp_tail2 import fold as _q36_fold
+
+        if (
+            torch.cuda.is_current_stream_capturing()
+            and attn_metadata is not None
+            and self._q36_tail_ok
+            and not _q36_fold.dl_ok(self)
+        ):
+            self._q36_dl_ok = False
+        if attn_metadata is not None and self._q36_tail_ok and _q36_fold.dl_ok(self):
+            if not getattr(self, "_q36_dl_live", False) and not torch.cuda.is_current_stream_capturing():
+                _q36_fold.dl_meta(self, None, None, num_reqs, warm=True)
+            hid = self.hidden_states
+
+            from vllm.q36.decode_step import mtp_prep as _q36_mp
+
+            _q36_hearly = _q36_mp.h_early_enabled()
+            for step in range(1, num_speculative_steps):
+                md, sm, ids, pos, key, step_t = _q36_fold.dl_pass(self, attn_metadata, step, num_tokens_padded)
+                with _q36_mp.hidden_early(_q36_hearly and step >= 2):
+                    hid = self._decode(
+                        num_reqs,
+                        num_tokens_padded,
+                        md,
+                        sm,
+                        num_tokens_across_dp,
+                        cudagraph_runtime_mode,
+                        num_speculative_steps,
+                        q36_step=step,
+                        q36_dl=(ids, pos, hid, key, step_t),
+                    )
+            return
+
         idx_mapping = self.idx_mapping[:num_reqs]
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
 
+        from vllm.q36.flags_decode_step import DRAFT_SLOT_NOPAD, mtp_tail_flags
+
+        q36_fused = False
+        if mtp_tail_flags()[0] and attn_metadata is not None and self._q36_tail_ok:
+            from vllm.q36.decode_step import mtp_tail as _q36_mt
+
+            q36_fused = _q36_mt.advance_ok(self)
+
         for step in range(1, num_speculative_steps):
+            if q36_fused:
+                if step == 1:
+
+                    from vllm.q36.flags_mtp_tail2 import mtp_tail2_flags
+
+                    from vllm.q36.mtp_tail2 import fold as _q36_fold
+
+                    if _q36_fold.transition_ok(self) and (
+                        torch.cuda.is_current_stream_capturing() or getattr(self, "_q36_t3_ready", False)
+                    ):
+
+                        _q36_fold.meta_buffer(self, num_speculative_steps)
+                        self._q36_t3_ready = False
+                    elif mtp_tail2_flags()[2]:
+
+                        self._q36_t3_ready = False
+                        from vllm.q36.mtp_tail2.kernels import meta_slots_and_step
+
+                        meta_slots_and_step(
+                            self, idx_mapping, query_start_loc, positions, step, num_speculative_steps
+                        )
+                    else:
+                        _q36_mt.slots_and_step(self, idx_mapping, query_start_loc, positions, step)
+                self._update_draft_decode_metadata(attn_metadata, num_reqs)
+                self._decode(
+                    num_reqs,
+                    num_tokens_padded,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                    num_speculative_steps,
+                    q36_step=step,
+                )
+                continue
             if attn_metadata is not None and (
                 self.advance_draft_positions or step == 1
             ):
@@ -342,6 +469,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     query_start_loc,
                     positions,
                     num_tokens_padded,
+                    pad=step == 1 or not DRAFT_SLOT_NOPAD,
                 )
                 self._update_draft_decode_metadata(attn_metadata, num_reqs)
 

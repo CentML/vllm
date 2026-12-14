@@ -1,0 +1,10 @@
+{
+ "cache_schema": "v2",
+ "cublas_version": "13.1.1",
+ "cuda_version": "13.0",
+ "cudnn_frontend_version": "1.34.0",
+ "cudnn_version": "92400",
+ "cutlass_dsl_version": "cpython-314;cpython-314-aarch64-linux-gnu;apache-tvm-ffi==0.1.11:08e0f08c3e0b47209f670e07b44d2699158fa941e49739f86b81211424fe6c5e;nvidia-cutlass-dsl-libs-base==4.8.0:157a20712366e4f6948784372247e4a4288b5c1aa36b30f072115eca946a9c40;nvidia-cutlass-dsl-libs-core==4.8.0:b13540e90431e787e7a8f471bd4d33c33b7523933b5b752e8875d9193d93a25d;nvidia-cutlass-dsl-libs-cu12==4.8.0:9461570e04f5339e246462af11b80a79bda6ef6031c198c1924a937f9f5445c8;nvidia-cutlass-dsl-libs-cu13==4.8.0:a083e0d121ceba39e3e61c2cef8dd300efa348acad8acc588f80c55552adec90;nvidia-cutlass-dsl==4.8.0:b166b4850f417452e6b81c6c1e7a02e358786cbb1eef0a4fc5e7b04cdaceff2e;torch==2.14.0:f266ed7bb09fea8ecc4ca5594ea81cd84e357e6c87f70397a4ac16c0fd6cfc40",
+ "flashinfer_version": "0.7.6.post1",
+ "gpu": "NVIDIA Graphics Device"
+}

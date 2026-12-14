@@ -4,12 +4,14 @@
 mod client;
 mod coordinator;
 mod error;
+pub mod ingress_trace;
 pub mod kv_events;
 mod metrics;
 pub mod mock_engine;
 mod prompt_block_hasher;
 pub mod protocol;
 pub mod runtime;
+mod sha256_hw;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
 mod transport;

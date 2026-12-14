@@ -14,7 +14,6 @@ from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
-
 class MambaBase(AttentionLayerBase):
     """Base class for Mamba-like layers which support the v1 engine.
     Inherit from this class if you implement a custom layer.
@@ -115,15 +114,19 @@ class MambaBase(AttentionLayerBase):
         """Get the attention backend class for this Mamba layer."""
         return get_mamba_attn_backend(self.mamba_type)
 
-
 def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
     # ReplaySSM verifies the whole window off one checkpoint, so it never
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
-    return vllm_config.num_spec_tokens_for_verification
 
+    from vllm import envs
+
+    if envs.VLLM_Q36_GDN_DECODE and envs.VLLM_Q36_GDN_NO_SPEC_BLOCKS:
+        return 0
+
+    return vllm_config.num_spec_tokens_for_verification
 
 def _get_mamba_checkpoint_alignment_info(
     vllm_config: VllmConfig,
@@ -146,7 +149,6 @@ def _get_mamba_checkpoint_alignment_info(
         requires_grid |= layer.requires_grid_checkpoint_alignment
     return alignment, requires_grid
 
-
 def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | None:
     """LCM of all Mamba layers' prefill checkpoint alignments.
 
@@ -157,7 +159,6 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | Non
     """
     alignment, _ = _get_mamba_checkpoint_alignment_info(vllm_config)
     return alignment
-
 
 def get_mamba_prefill_checkpoint_grid(
     vllm_config: VllmConfig, alignment: int | None = None
@@ -176,7 +177,6 @@ def get_mamba_prefill_checkpoint_grid(
         return lcm(cache_config.prefix_match_unit, alignment)
     assert cache_config.mamba_block_size is not None
     return cache_config.mamba_block_size
-
 
 def get_kv_cache_checkpoint_alignment(vllm_config: VllmConfig) -> int | None:
     """Model-wide prefill checkpoint alignment shared by every Mamba KV cache

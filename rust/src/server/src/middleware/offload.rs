@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::http::Request;
@@ -12,6 +12,7 @@ use tonic::Status;
 use tower::Service;
 use tower::layer::layer_fn;
 use tracing::error;
+use vllm_engine_core_client::ingress_trace::{self, EarlyStamps};
 
 use crate::error::{ApiError, server_error};
 use crate::state::AppState;
@@ -74,8 +75,18 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<B>) -> Self::Future {
-        if !should_offload(req.uri().path()) {
+    fn call(&mut self, mut req: Request<B>) -> Self::Future {
+        let offload = should_offload(req.uri().path());
+        let grpc_generate = is_grpc_generate(req.uri().path());
+        let traced = grpc_generate && ingress_trace::enabled();
+        if traced {
+            let now = ingress_trace::now_us();
+            req.extensions_mut().insert(EarlyStamps {
+                h2_us: now,
+                task_us: now,
+            });
+        }
+        if !offload || (grpc_generate && grpc_inline()) {
             return Box::pin(self.inner.call(req));
         }
 
@@ -85,7 +96,16 @@ where
         // HTTP responses, the response body is still polled on the HTTP runtime.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        let task = AbortOnDropHandle::new(self.state.request_runtime().spawn(inner.call(req)));
+        let task = if traced {
+            AbortOnDropHandle::new(self.state.request_runtime().spawn(async move {
+                if let Some(stamps) = req.extensions_mut().get_mut::<EarlyStamps>() {
+                    stamps.task_us = ingress_trace::now_us();
+                }
+                inner.call(req).await
+            }))
+        } else {
+            AbortOnDropHandle::new(self.state.request_runtime().spawn(inner.call(req)))
+        };
 
         Box::pin(async move {
             match task.await {
@@ -119,6 +139,23 @@ fn should_offload(path: &str) -> bool {
     OFFLOADED_PATHS.contains(&path)
 }
 
+const GRPC_GENERATE_PATHS: &[&str] = &["/vllm.Inference/Generate", "/vllm.Inference/GenerateStream"];
+
+fn is_grpc_generate(path: &str) -> bool {
+    GRPC_GENERATE_PATHS.contains(&path)
+}
+
+pub(crate) const GRPC_INLINE_ENV: &str = "VLLM_RS_GRPC_INLINE";
+
+fn grpc_inline() -> bool {
+    static INLINE: OnceLock<bool> = OnceLock::new();
+    *INLINE.get_or_init(|| parse_flag(std::env::var(GRPC_INLINE_ENV).ok().as_deref()))
+}
+
+fn parse_flag(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "TRUE" | "True"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::should_offload;
@@ -138,6 +175,20 @@ mod tests {
         assert!(should_offload("/v1/systemone"));
         assert!(should_offload("/vllm.Inference/Generate"));
         assert!(should_offload("/vllm.Inference/GenerateStream"));
+    }
+
+    #[test]
+    fn grpc_generate_paths_and_inline_flag() {
+        use super::{is_grpc_generate, parse_flag};
+        assert!(is_grpc_generate("/vllm.Inference/Generate"));
+        assert!(is_grpc_generate("/vllm.Inference/GenerateStream"));
+        assert!(!is_grpc_generate("/v1/chat/completions"));
+        assert!(!is_grpc_generate("/vllm.Control/GetModelInfo"));
+        assert!(parse_flag(Some("1")));
+        assert!(parse_flag(Some("true")));
+        assert!(!parse_flag(None));
+        assert!(!parse_flag(Some("0")));
+        assert!(!parse_flag(Some("")));
     }
 
     #[test]

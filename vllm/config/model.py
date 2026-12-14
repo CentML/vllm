@@ -131,7 +131,6 @@ _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
     "draft": [],
 }
 
-
 def _modelopt_mixed_has_nvfp4(quant_config: dict[str, Any] | None) -> bool:
     """Whether a ModelOpt MIXED_PRECISION checkpoint quantizes any layer to NVFP4.
 
@@ -146,11 +145,9 @@ def _modelopt_mixed_has_nvfp4(quant_config: dict[str, Any] | None) -> bool:
         for info in layers.values()
     )
 
-
 AttnTypeStr = Literal[
     "decoder", "encoder", "encoder_only", "encoder_decoder", "attention_free", "hybrid"
 ]
-
 
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class ModelConfig:
@@ -1480,6 +1477,10 @@ class ModelConfig:
             OnlineQuantizationConfig,
         )
 
+        from vllm.q36.moe_gemm.quant import maybe_apply as _q36_maybe_apply_quant
+
+        _q36_maybe_apply_quant(self)
+
         requested_quantization = self.quantization
         supported_quantization = me_quant.QUANTIZATION_METHODS
         if self.quantization is not None:
@@ -2603,7 +2604,6 @@ class ModelConfig:
             and "nvfp4" in quant_config.get("format", "").lower()
         )
 
-
 def get_served_model_name(model: str, served_model_name: str | list[str] | None):
     """If the input is a non-empty list, the first model_name in
     `served_model_name` is taken.
@@ -2616,7 +2616,6 @@ def get_served_model_name(model: str, served_model_name: str | list[str] | None)
     if isinstance(served_model_name, list):
         return served_model_name[0]
     return served_model_name
-
 
 # Some model suffixes are based on auto classes from Transformers:
 # https://huggingface.co/docs/transformers/en/model_doc/auto
@@ -2640,10 +2639,8 @@ _SUFFIX_TO_DEFAULTS: list[tuple[str, tuple[RunnerType, ConvertType]]] = [
     ("Model", ("pooling", "embed")),
 ]
 
-
 def iter_architecture_defaults():
     yield from _SUFFIX_TO_DEFAULTS
-
 
 def try_match_architecture_defaults(
     architecture: str,
@@ -2664,7 +2661,6 @@ def try_match_architecture_defaults(
 
     return None
 
-
 _STR_DTYPE_TO_TORCH_DTYPE = {
     "half": torch.float16,
     "float16": torch.float16,
@@ -2673,10 +2669,8 @@ _STR_DTYPE_TO_TORCH_DTYPE = {
     "bfloat16": torch.bfloat16,
 }
 
-
 def str_dtype_to_torch_dtype(type: str):
     return _STR_DTYPE_TO_TORCH_DTYPE.get(type)
-
 
 # model_type -> reason
 _FLOAT16_NOT_SUPPORTED_MODELS = {
@@ -2687,13 +2681,11 @@ _FLOAT16_NOT_SUPPORTED_MODELS = {
     "shieldgemma2": "Numerical instability. Please use bfloat16 or float32 instead.",
 }
 
-
 def _is_valid_dtype(model_type: str, dtype: torch.dtype):
     if model_type in _FLOAT16_NOT_SUPPORTED_MODELS and dtype == torch.float16:  # noqa: E501, SIM103
         return False
 
     return True
-
 
 def _check_valid_dtype(model_type: str, dtype: torch.dtype):
     if model_type in _FLOAT16_NOT_SUPPORTED_MODELS and dtype == torch.float16:
@@ -2703,7 +2695,6 @@ def _check_valid_dtype(model_type: str, dtype: torch.dtype):
         )
 
     return True
-
 
 def _resolve_auto_dtype(
     model_type: str,
@@ -2747,7 +2738,6 @@ def _resolve_auto_dtype(
     )
 
     return preferred_dtype
-
 
 def _get_and_verify_dtype(
     model_id: str,
@@ -2802,7 +2792,6 @@ def _get_and_verify_dtype(
 
     return torch_dtype
 
-
 def _get_head_dtype(
     config: PreTrainedConfig, dtype: torch.dtype, runner_type: str
 ) -> torch.dtype:
@@ -2825,7 +2814,6 @@ def _get_head_dtype(
         return dtype
     else:
         raise ValueError(f"Unknown dtype: {head_dtype}")
-
 
 def _get_and_verify_max_len(
     hf_config: PreTrainedConfig,

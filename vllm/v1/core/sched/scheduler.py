@@ -100,7 +100,6 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
-
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 
@@ -417,6 +416,10 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
+        from vllm.q36.kv_capacity.load_path import install as _q36_load_path
+
+        self._q36_load_path = _q36_load_path(self)
+
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
@@ -443,6 +446,15 @@ class Scheduler(SchedulerInterface):
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
+
+        from vllm.q36.host_runtime.sched_policy import AdaptivePrefillInterval
+
+        self._q36_prefill_interval = AdaptivePrefillInterval.from_flags()
+
+        from vllm.q36.attention_kv.k8v4 import ImageBudget
+
+        self._q36_image_budget = ImageBudget.from_config(vllm_config)
+
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -796,6 +808,9 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+        q36_img = self._q36_image_budget
+        if q36_img is not None:
+            q36_img.begin()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -805,6 +820,11 @@ class Scheduler(SchedulerInterface):
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+
+        if self._q36_prefill_interval is not None and hold is None:
+            defer_prefills = self._q36_prefill_interval.defer(
+                sum(not r.is_prefill_chunk for r in self.running)
+            )
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -924,6 +944,12 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if q36_img is not None and not q36_img.take(
+                request.request_id, request.num_computed_tokens, num_new_tokens
+            ):
+                req_index += 1
+                continue
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
@@ -978,6 +1004,8 @@ class Scheduler(SchedulerInterface):
 
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
+                            if q36_img is not None:
+                                q36_img.release(preempted_req_id)
                             if (
                                 self.ec_connector is not None
                                 and not self.is_encoder_decoder
@@ -1018,6 +1046,8 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if q36_img is not None:
+                    q36_img.release(request.request_id)
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -1128,10 +1158,15 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+
+            q36_lp = self._q36_load_path
+            q36_lp_held = 0
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                num_running = (
+                    len(self.running) + self.num_waiting_for_streaming_input + q36_lp_held
+                )
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -1196,6 +1231,16 @@ class Scheduler(SchedulerInterface):
                         # hash. Recomputing KV must use the current token sequence.
                         request.block_hashes.clear()
                         request.update_block_hashes()
+
+                    if q36_lp is not None and not loads_only:
+                        q36_verdict = q36_lp.admit(request, now=not num_scheduled_tokens)
+                        if q36_verdict == "wait":
+                            break
+                        if q36_verdict == "defer":
+                            q36_lp_held += 1
+                            skip_request(request_queue)
+                            continue
+
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = (
                         self.aux_output_connector.max_cache_hit(request)
@@ -1525,6 +1570,13 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
+                if (
+                    q36_img is not None
+                    and not load_kv_async
+                    and not q36_img.take(request_id, num_computed_tokens, num_new_tokens)
+                ):
+                    break
+
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
                 # mismatching local and remote block counts.
@@ -1581,6 +1633,8 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if q36_img is not None:
+                        q36_img.release(request_id)
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager. Encoder-decoder models allocate only after scheduling.
@@ -3031,6 +3085,53 @@ class Scheduler(SchedulerInterface):
             eco.scheduler_stats = stats
 
         return engine_core_outputs
+
+    def reconcile_steady_burst_intermediate(
+        self,
+        req_ids: list[str],
+        inter_tokens: list[list[int]],
+        inter_ns_sum: list[int],
+        inter_drafted_sum: list[int],
+        inter_verified_sum: list[int],
+        inter_num_drafts: int,
+        inter_d_pos: list[int],
+        inter_v_pos: list[int],
+        inter_a_pos: list[int],
+    ) -> tuple[dict[str, list[int]], SpecDecodingStats | None]:
+
+        emitted_by_req: dict[str, list[int]] = {}
+        for r, req_id in enumerate(req_ids):
+            toks = inter_tokens[r]
+            ns_sum = inter_ns_sum[r]
+            req = self.requests.get(req_id)
+            if req is None or req.is_finished():
+                continue
+            if toks:
+                req.append_output_token_ids(toks)
+                emitted_by_req[req_id] = toks
+            if ns_sum:
+                req.num_computed_tokens += ns_sum
+                self.kv_cache_manager.cache_blocks(
+                    req, req.num_computed_tokens - req.num_in_flight_tokens
+                )
+        spec_stats: SpecDecodingStats | None = None
+        if (
+            inter_num_drafts > 0
+            and self.make_spec_decoding_stats is not None
+            and self.collect_stats
+        ):
+            spec_stats = SpecDecodingStats.new(self.num_spec_tokens)
+            spec_stats.num_drafts += inter_num_drafts
+            spec_stats.num_draft_tokens += sum(inter_drafted_sum)
+            spec_stats.num_verified_tokens += sum(inter_verified_sum)
+            spec_stats.num_accepted_tokens += sum(inter_a_pos)
+            for i in range(
+                min(len(inter_a_pos), len(spec_stats.num_accepted_tokens_per_pos))
+            ):
+                spec_stats.num_draft_tokens_per_pos[i] += inter_d_pos[i]
+                spec_stats.num_verified_tokens_per_pos[i] += inter_v_pos[i]
+                spec_stats.num_accepted_tokens_per_pos[i] += inter_a_pos[i]
+        return emitted_by_req, spec_stats
 
     def _publish_ec_events(self, ec_events: list[ECCacheEvent]) -> None:
         """Publish EC events together with the ones queued by the EC connector."""
