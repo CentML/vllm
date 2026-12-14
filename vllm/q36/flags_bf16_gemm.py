@@ -36,7 +36,7 @@ TABLE = define(
     "override of the bf16_gemm tables for A/B: ';'-separated <gemm>=<max_m>:<tactic>,... entries (gemm: mtp_fc, "
     "router, in_proj_ba; tactic: 'stock', 'q36' (q36's BF16_SHIPPED pick), a q36 CuTe tactic name, 'lt' or "
     "'lt:<128 hex digits>'; max_m 0 = unbounded), e.g. 'router=0:q36'; a gemm not named keeps its default table "
-    "(the VR200-measured one on a 212-SM GPU, else q36's BF16_SHIPPED)",
+    "(the VR200-measured table on Vera Rubin GPUs, else the shipped default table)",
     default="",
     parse=_str,
 )

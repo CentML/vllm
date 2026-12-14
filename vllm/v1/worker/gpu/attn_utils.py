@@ -52,6 +52,7 @@ if TYPE_CHECKING:
         CudaGraphManager,
     )
 
+
 @dataclass(frozen=True, slots=True)
 class AttentionCGSupportInfo:
     min_cg_support: AttentionCGSupport = AttentionCGSupport.ALWAYS
@@ -69,6 +70,7 @@ class AttentionCGSupportInfo:
             return AttentionCGSupportInfo(support, backend)
         return self
 
+
 @dataclass(frozen=True, slots=True)
 class FastPrefillBatchMetadata:
     """Per-step inputs for the KV-sharing fast prefill path."""
@@ -76,6 +78,7 @@ class FastPrefillBatchMetadata:
     logits_indices_padded: torch.Tensor
     num_logits_indices: int
     max_logits_per_req: int
+
 
 class FastPrefillHelper:
     """Decides per step whether to arm the KV-sharing fast prefill path, and
@@ -130,6 +133,7 @@ class FastPrefillHelper:
             max_logits_per_req=int(np.diff(cu_num_logits_np).max()),
         )
 
+
 def get_kv_cache_layer_configs(
     vllm_config: VllmConfig,
 ) -> dict[str, KVCacheLayerConfig]:
@@ -152,6 +156,7 @@ def get_kv_cache_layer_configs(
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs
 
+
 def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
@@ -160,6 +165,7 @@ def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
         for layer_name, attn_module in attn_layers.items()
         if (kv_tgt_layer := getattr(attn_module, "kv_sharing_target_layer_name", None))
     }
+
 
 def get_kv_sharing_fast_prefill_eligible_layers(
     vllm_config: VllmConfig, draft_layer_names: set[str] | None = None
@@ -189,6 +195,7 @@ def get_kv_sharing_fast_prefill_eligible_layers(
             break
         eligible_layers.add(layer_name)
     return eligible_layers
+
 
 def init_attn_backend(
     kv_cache_config: KVCacheConfig,
@@ -303,6 +310,7 @@ def init_attn_backend(
     attn_cg_support_info = get_attn_cg_support(attn_groups, vllm_config)
     return attn_groups, attn_cg_support_info, kernel_block_sizes
 
+
 def get_attn_cg_support(
     attn_groups: list[list[AttentionGroup]],
     vllm_config: VllmConfig,
@@ -330,6 +338,7 @@ def get_attn_cg_support(
         min_cg_attn_backend=min_cg_attn_backend,
     )
 
+
 def get_query_lens_mismatch_unsupported_backend(
     attn_groups: list[list[AttentionGroup]],
     checked_layer_names: set[str] | None = None,
@@ -349,6 +358,7 @@ def get_query_lens_mismatch_unsupported_backend(
             if not group.backend.supports_device_cpu_query_lens_mismatch():
                 return group.backend.__name__
     return None
+
 
 def get_varlen_cudagraph_unsupported_backend(
     attn_groups: list[list[AttentionGroup]],
@@ -382,6 +392,7 @@ def get_varlen_cudagraph_unsupported_backend(
             if bound is None or bound < max_query_len:
                 return group.backend.__name__, bound
     return None
+
 
 def init_kv_cache(
     forward_context: dict[str, Any],
@@ -420,6 +431,7 @@ def init_kv_cache(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )
 
+
 def bind_kv_caches(
     kv_caches: dict[str, torch.Tensor],
     forward_context: dict[str, Any],
@@ -437,6 +449,7 @@ def bind_kv_caches(
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 
+
 def build_slot_mappings_by_layer(
     slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
 ) -> dict[str, torch.Tensor]:
@@ -446,6 +459,7 @@ def build_slot_mappings_by_layer(
         for layer_name in kv_cache_group.layer_names:
             slot_mappings_by_layer[layer_name] = slot_mapping
     return slot_mappings_by_layer
+
 
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],

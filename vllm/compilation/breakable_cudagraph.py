@@ -49,6 +49,7 @@ from vllm.utils.torch_utils import weak_ref_tensor, weak_ref_tensors
 
 logger = init_logger(__name__)
 
+
 def is_breakable_cudagraph_enabled(
     compilation_config: CompilationConfig | None = None,
 ) -> bool:
@@ -61,12 +62,15 @@ def is_breakable_cudagraph_enabled(
     # VllmConfig): fall back to the environment variable.
     return bool(envs.VLLM_USE_BREAKABLE_CUDAGRAPH)
 
+
 F = TypeVar("F", bound=Callable[..., Any])
+
 
 def _weak_ref_capture_arg(arg: Any) -> Any:
     if isinstance(arg, QuantizedActivation):
         return arg.weak_ref()
     return weak_ref_tensor(arg)
+
 
 def eager_break_during_capture(fn: F) -> F:
     """Decorator that turns a custom-op Python kernel into a "break point"
@@ -123,9 +127,11 @@ def eager_break_during_capture(fn: F) -> F:
         )
     return wrapper  # type: ignore[return-value]
 
+
 # ---------------------------------------------------------------------------
 # Capture context
 # ---------------------------------------------------------------------------
+
 
 class BreakableCUDAGraphCapture:
     """Stream-capture context that supports eager breaks via `add_eager`.
@@ -160,6 +166,7 @@ class BreakableCUDAGraphCapture:
         self._num_eager_breaks: int = 0
         self._current_graph: torch.cuda.CUDAGraph | None = None
         self._capturing: bool = False
+
     # --- context manager protocol ----------------------------------------
 
     def __enter__(self) -> BreakableCUDAGraphCapture:
@@ -245,9 +252,11 @@ class BreakableCUDAGraphCapture:
             f"eager_breaks={self.num_eager_breaks})"
         )
 
+
 # ---------------------------------------------------------------------------
 # Wrapper that mirrors CUDAGraphWrapper's interface
 # ---------------------------------------------------------------------------
+
 
 @dataclasses.dataclass(slots=True)
 class _BreakableEntry:
@@ -255,6 +264,7 @@ class _BreakableEntry:
     capture: BreakableCUDAGraphCapture | None = None
     output: Any = None
     input_addresses: list[int] | None = None
+
 
 class BreakableCUDAGraphWrapper:
     """Drop-in replacement for `CUDAGraphWrapper` that uses

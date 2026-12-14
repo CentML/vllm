@@ -21,6 +21,7 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
+
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     """Autoregressive (AR) drafting that depends on target model state.
 
@@ -696,6 +697,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             advance_draft_positions=self.advance_draft_positions,
         )
 
+
 @triton.jit
 def _prepare_prefill_inputs_kernel(
     last_token_indices_ptr,
@@ -778,6 +780,7 @@ def _prepare_prefill_inputs_kernel(
             mask = block < max_num_reqs
             tl.store(last_token_indices_ptr + block, 0, mask=mask)
 
+
 def prepare_prefill_inputs(
     # [num_reqs]
     last_token_indices: torch.Tensor,
@@ -815,6 +818,7 @@ def prepare_prefill_inputs(
         BLOCK_SIZE=1024,
     )
     return last_token_indices
+
 
 @triton.jit
 def _prepare_decode_inputs_kernel(
@@ -869,6 +873,7 @@ def _prepare_decode_inputs_kernel(
         tl.store(positions_ptr + req_idx, position)
         seq_len = tl.minimum(seq_len + 1, max_model_len)
     tl.store(seq_lens_ptr + req_idx, seq_len)
+
 
 @triton.jit
 def _update_draft_inputs_kernel(
@@ -941,6 +946,7 @@ def _update_draft_inputs_kernel(
         seq_len = tl.load(seq_lens_ptr + req_idx)
         seq_len = tl.minimum(seq_len + 1, max_model_len)
         tl.store(seq_lens_ptr + req_idx, seq_len)
+
 
 def update_draft_inputs(
     draft_tokens: torch.Tensor,

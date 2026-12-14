@@ -86,6 +86,7 @@ def _quantize_mxfp4_moe_weight(
 
     return w_quant, w_scales
 
+
 class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
     """Online MXFP4 linear method.
     Loads bf16/fp16 checkpoints and quantizes weights to MXFP4 (microscaling
@@ -157,6 +158,7 @@ class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
 
     def fuse_input_hadamard(self, layer: Module, size: int) -> bool:
         return self.kernel.fuse_input_hadamard(size)
+
 
 class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """MoE method for online MXFP4 (block) quantization."""

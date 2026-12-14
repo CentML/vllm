@@ -23,6 +23,7 @@ HUGEPAGE_SIZES = {"2MB": 2 << 20, "1GB": 1 << 30}
 _MAP_HUGETLB = 0x40000
 _MAP_HUGE_SHIFT = 26
 
+
 def parse_hugepage_size(value: object) -> int | None:
     """Parse `cpu_hugepage_block_size`; `None` or `"none"` disables it."""
     key = str(value or "none").upper()

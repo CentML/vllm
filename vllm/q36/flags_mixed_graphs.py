@@ -91,7 +91,7 @@ MIXED_HOST_PENALTY = define(
     "VLLM_Q36_MIXED_HOST_PENALTY",
     "new penalized requests: build the prompt-token bitmask only for requests with a repetition penalty (its only "
     "reader) and count output tokens only for resumed requests (prefill longer than the prompt); the output counts "
-    "are zeroed as stock, no bincount launch when neither applies (MLPerf sampling: presence penalty only)",
+    "are zeroed as stock, no bincount launch when neither applies (e.g. presence penalty only)",
 )
 MIXED_HOST_DRAFT_STATS = define(
     "VLLM_Q36_MIXED_HOST_DRAFT_STATS",

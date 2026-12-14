@@ -90,6 +90,7 @@ from .utils import (
     spec_decode_needs_target_embed,
 )
 
+
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     config = vllm_config.model_config.hf_text_config
     parallel_config = vllm_config.parallel_config
@@ -99,6 +100,7 @@ def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
         and not getattr(config, "mlp_only_layers", [])
         and getattr(config, "decoder_sparse_step", 1) == 1
     )
+
 
 def _should_replicate_misaligned_shared_expert(
     intermediate_size: int,
@@ -130,6 +132,7 @@ def _should_replicate_misaligned_shared_expert(
         f"the OCP MX group size {group_size}. Choose a compatible "
         "tensor-parallel size or enable expert parallelism."
     )
+
 
 class Qwen3NextSparseMoeBlock(nn.Module):
     def __init__(
@@ -512,6 +515,7 @@ class Qwen3NextAttention(nn.Module):
         output, _ = self.o_proj(attn_output)
         return output
 
+
 class Qwen3NextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -671,6 +675,7 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         return hidden_states, residual
 
+
 @support_torch_compile
 class Qwen3NextModel(nn.Module, EagleModelMixin):
     hf_to_vllm_mapper = WeightsMapper(
@@ -810,6 +815,7 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
+
 class QwenNextMixtureOfExperts(MixtureOfExperts):
     model: Qwen3NextModel
     num_local_physical_experts: int
@@ -853,6 +859,7 @@ class QwenNextMixtureOfExperts(MixtureOfExperts):
         self.num_local_physical_experts = example_moe.n_local_physical_experts
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
+
 
 class Qwen3NextForCausalLM(
     nn.Module,

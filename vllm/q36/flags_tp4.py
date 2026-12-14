@@ -43,7 +43,7 @@ TP4_ATTN = define(
 )
 TP4_ATTN_KV_BOUND = define(
     "VLLM_Q36_TP4_ATTN_KV_BOUND",
-    "TP4 eighth-octave KV bound bucket in decode attention plan and whole-step graph key (q36 --attn-kv-bound)",
+    "TP4 eighth-octave KV bound bucket in decode attention plan and whole-step graph key",
     default=True,
 )
 TP4_MOE = define(

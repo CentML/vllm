@@ -20,14 +20,14 @@ LM_HEAD_CUTE_TABLE = define(
     "256:cutedsl_sm107_bf16_t256x160_c2x1_2cta_swap0_rn; 'lt' = cuBLASLt's heuristic default, 'lt:<128 hex "
     "digits>' = that cuBLASLt algorithm descriptor; max_m 0 = above the previous rows; 'stock' as the tactic keeps "
     "the stock F.linear for that band); 'q36': q36's BF16_SHIPPED; empty: the VR200-measured table "
-    "(vllm/q36/vocab_tail/lm_head.py MEASURED_VR200) on a 212-SM GPU, else q36's BF16_SHIPPED",
+    "(vllm/q36/vocab_tail/lm_head.py MEASURED_VR200) on Vera Rubin GPUs, else BF16_SHIPPED",
     default="",
     parse=_str,
 )
 VERIFY_FOUR_LAUNCH = define(
     "VLLM_Q36_VERIFY_FOUR_LAUNCH",
-    "native verifier (VLLM_Q36_SAMPLER) in q36's launch form: prep -> select -> pass -> finalize (q36k "
-    "sample/select.rs verify), instead of the two-launch port (prep -> select with per-request atomics)",
+    "native verifier (VLLM_Q36_SAMPLER) in four-launch form: prep -> select -> pass -> finalize, "
+    "instead of the two-launch form (prep -> select with per-request atomics)",
 )
 VERIFY_FUSED_GATHER = define(
     "VLLM_Q36_VERIFY_FUSED_GATHER",

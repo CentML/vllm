@@ -4,7 +4,7 @@ from vllm.q36.flags import define
 
 DENSE_LARGE = define(
     "VLLM_Q36_DENSE_LARGE",
-    "q36 dense MXFP8 policy above 32 rows (q36k gemm/dense.rs select_mxfp8: tuned > shipped > heuristic): a pinned "
+    "q36 dense MXFP8 policy above 32 rows (tuned > shipped > heuristic): a pinned "
     "candidate per (n, k, side-stream cap, M band) on q36's 42-point grid among FlashInfer's SM107 CuTe DSL kernel "
     "(q36's 31 mx107 tactics, launched from vllm/q36/dense_gemm) and FlashInfer's CUTLASS MXFP8 GEMM, on the same "
     "weights and scales. Tuned at startup with VLLM_Q36_DENSE_TUNE (q36 margins, band-aware round 2, disk cache); "
@@ -18,7 +18,7 @@ DENSE_LARGE_PDL = define(
 DENSE_SIDE_CAP = define(
     "VLLM_Q36_DENSE_SIDE_CAP",
     "layers installed with a side-stream CTA cap (shared expert gate_up / down, VLLM_Q36_SIDE_GEMM_MAX_CTAS) above "
-    "32 rows: 1 = q36's rule (q36k autotune.rs:107-134, --side-gemm-max-ctas 32): tuned only among candidates whose "
+    "32 rows: 1 = capped rule (tuned only among candidates whose "
     "grid is at most max(cap, the least grid of any candidate); 2 = strict: also persistent CuTe DSL tactics compiled "
     "with the cap as their grid bound, so every pick launches at most cap CTAs at every row count; 0 = uncapped above "
     "32 rows (stock)",

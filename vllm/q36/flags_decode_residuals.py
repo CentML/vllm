@@ -7,7 +7,7 @@ SPLIT_ONE_WAVE = define(
     "q36 split planner without its latency term ceil(max_kv / 16384): decode / verify splits fill one wave of the SMs "
     "(cap 40 at 1-2 decoders), as FlashInfer's own rule. Decode graphs are captured with max_kv = max_model_len, so "
     "the term gives 16 splits (2-4 waves) from 7 decoders on. Faster for batches of similar KV lengths, slower for "
-    "skewed ones (one long context among short ones: MLPerf traffic), so off in the recipe "
+    "skewed ones (one long context among short ones), so off in the default recipe "
     "(needs VLLM_Q36_ATTN_SPLIT_PLANNER)",
 )
 
@@ -28,6 +28,6 @@ KV4_FIRST_FUSED = define(
 
 KF_FORM_CACHE = define(
     "VLLM_Q36_KF_FORM_CACHE",
-    "keep the Kernel Factory prefill attention's compiled kernel forms as AOT objects under "
+    "keep the custom CuTe DSL prefill attention's compiled kernel forms as AOT objects under "
     "$VLLM_CACHE_ROOT/q36_kf_forms and load them at later starts instead of compiling all 72 again (~72 s)",
 )

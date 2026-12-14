@@ -18,9 +18,9 @@ SAMPLER_PDL = define(
 )
 DRAFT_SAMPLING = define(
     "VLLM_Q36_DRAFT_SAMPLING",
-    "draft law of the native sampler (q36 --draft-sampling): probabilistic = requests with T > 0 and top-k draw "
+    "draft law of the native sampler: probabilistic = requests with T > 0 and top-k draw "
     "from their processed distribution (top-k <= 32); greedy = argmax of the penalized MTP logits for every request "
-    "(one-hot law); empty: probabilistic (q36's default)",
+    "(one-hot law); empty: probabilistic (default)",
     default="",
     parse=lambda raw: {"": "", "probabilistic": "probabilistic", "greedy": "greedy"}[raw.strip()],
 )
@@ -32,7 +32,7 @@ DRAFT_HEAD_NVFP4 = define(
 )
 DRAFT_HEAD_NVFP4_MAX_M = define(
     "VLLM_Q36_DRAFT_HEAD_NVFP4_MAX_M",
-    "largest draft pass (rows) served by the NVFP4 draft head (q36 --draft-lm-head-fp4-max-m; <= 32; 0: q36's 8)",
+    "largest draft pass (rows) served by the NVFP4 draft head (<= 32; 0: default 8)",
     default=0,
     parse=_int,
 )
@@ -43,7 +43,7 @@ DRAFT_HEAD_MXFP8 = define(
 )
 DRAFT_HEAD_MXFP8_MAX_M = define(
     "VLLM_Q36_DRAFT_HEAD_MXFP8_MAX_M",
-    "largest draft pass (rows) served by the MXFP8 draft head (q36 --draft-lm-head-mxfp8-max-m; 0: 256)",
+    "largest draft pass (rows) served by the MXFP8 draft head (0: default 256)",
     default=0,
     parse=_int,
 )
@@ -66,13 +66,13 @@ MTP_SHARED_FOLD = define(
 )
 MTP_SHARED_FOLD_MAX_T = define(
     "VLLM_Q36_MTP_SHARED_FOLD_MAX_T",
-    "draft MoE calls of at most this many rows fold the shared expert (q36 --shared-fold-max-t; 0: 12)",
+    "draft MoE calls of at most this many rows fold the shared expert (0: default 12)",
     default=0,
     parse=_int,
 )
 SAMPLER_LOWB_SELECT = define(
     "VLLM_Q36_SAMPLER_LOWB_SELECT",
-    "1-CTA/SM zero-spill select_kernel<true,1> (kWarpSubBatch=64, 2 barriers, 155 regs matching q36 8e9fa7b3) "
+    "1-CTA/SM zero-spill select_kernel<true,1> (kWarpSubBatch=64, 2 barriers, 155 regs) "
     "for draft at <= SMs rows, select_kernel<false,1> for verify at <= SMs CTAs, and verify prep spl=1 at <= 32 rows; "
     "bitwise identical outputs. Read once per process by q36_ops::mtp_sample_{draft,verify}",
 )

@@ -32,9 +32,24 @@ def _model_dir() -> str:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
-    if cfg is not None and os.path.isdir(cfg.model_config.model):
-        return cfg.model_config.model
-    return os.environ.get("Q36_MODEL", "/cache/models/Qwen3.6-35B-A3B")
+    if cfg is not None:
+        model = cfg.model_config.model
+        if os.path.isdir(model):
+            return model
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(
+            model,
+            revision=getattr(cfg.model_config, "revision", None),
+            allow_patterns=["model.safetensors.index.json", "*.safetensors"],
+        )
+    env_dir = os.environ.get("Q36_MODEL", "")
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    raise FileNotFoundError(
+        "q36 moe_gemm.fold: cannot resolve model checkpoint directory; "
+        "pass a local model path or Hugging Face repo ID via vLLM model config, or set Q36_MODEL"
+    )
 
 def _ckpt_prefix(layer_name: str, mtp: bool) -> str:
     m = re.search(r"layers\.(\d+)\.mlp", layer_name)

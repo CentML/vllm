@@ -16,8 +16,8 @@ TP4_RANK_CPUS = define(
     "TP4 workers (vllm/q36/tp4/affinity.py, at TP4 comm init): each rank's worker process pins all its threads to its "
     "own GPU's share of the CPUs it may use (the GPU's NUMA node from sysfs; whole cores of the process's affinity on "
     "that node, split evenly in device order among the engine's GPUs there: the launcher's per-GPU worker set) instead "
-    "of the union of the four GPUs' sets the C4 launcher gives the engine (q36 --rank-cpus, omp/tp4 da18524). Runtime "
-    "placement only (outputs unchanged); disclose the CPU placement",
+    "of the union of the four GPUs' sets the launcher gives the engine. Runtime "
+    "placement only (outputs unchanged)",
 )
 TP4_VERIFY_EX = define(
     "VLLM_Q36_TP4_VERIFY_EX",

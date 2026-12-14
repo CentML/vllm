@@ -3093,6 +3093,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def pcp_manager_cls(self) -> type[pcp.PCPManager]:
         return pcp.PCPManager
 
+
 class ExecuteModelState(NamedTuple):
     input_batch: InputBatch
     attn_metadata: dict[str, Any] | None
@@ -3104,6 +3105,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+
 
 class BatchReqState(NamedTuple):
     """CPU request state for a scheduled batch, in batch (sorted) order."""
@@ -3122,6 +3124,7 @@ class BatchReqState(NamedTuple):
     has_prefill: bool
     prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
     decode_graph_eligible: bool
+
 
 def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],

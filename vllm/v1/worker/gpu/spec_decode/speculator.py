@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
 def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
     """Whether the target replaces the drafter's input with its HC residual.
 
@@ -68,6 +69,7 @@ def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
 
     target_cls = get_model_cls(vllm_config.model_config)
     return hasattr(target_cls, "get_mtp_target_hidden_states")
+
 
 class BaseSpeculator(ABC):
     """Base class for V2 model runner speculators.
@@ -158,6 +160,7 @@ class BaseSpeculator(ABC):
         if model := getattr(self, "model", None):
             clear_layer_kv_caches(model.modules())
             remove_bytecode_hooks(model)
+
 
 class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target

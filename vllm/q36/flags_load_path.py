@@ -33,7 +33,7 @@ LOAD_PATH = define(
 LOAD_PATH_NOW = define(
     "VLLM_Q36_LOAD_PATH_NOW",
     "VLLM_Q36_LOAD_PATH: when an admission's loads run in the step's pre-ops and the request is computed in the "
-    "admitting step: 'q36' (default: only when the step has no other work, q36 sched.rs add_prefills / admit), "
+    "admitting step: 'q36' (default: only when the step has no other work), "
     "'always' (every admission: the copy then waits for the previous step and the step waits for the copy), 'never' "
     "(always overlap the step and compute the request in the next one)",
     default="q36",

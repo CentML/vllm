@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 INVALID_JOB_ID = -1
 
+
 @dataclass
 class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     """Metadata passed from scheduler to worker for CPU offload operations.

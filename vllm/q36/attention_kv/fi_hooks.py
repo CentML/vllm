@@ -503,7 +503,7 @@ class ImplHooks:
                 set_decode_sm_count(None)
             self.stats["k8v4_prefill_gen"] = self.stats.get("k8v4_prefill_gen", 0) + 1
             if self.stats["k8v4_prefill_gen"] == 1:
-                logger.info("q36 highconc: first Generation prefill (AG-07, %d rows, sm count %d)", md.num_prefills,
+                logger.info("q36 highconc: first Generation prefill (%d rows, sm count %d)", md.num_prefills,
                             gp.sm_count)
             return
 
@@ -631,7 +631,7 @@ class ImplHooks:
             set_decode_sm_count(None)
         n = self.stats["fp8_prefill_gen"] = self.stats.get("fp8_prefill_gen", 0) + 1
         if n == 1:
-            logger.info("q36 highconc: first FP8 Generation prefill (AG-07, %d rows, sm count %d)", md.num_prefills,
+            logger.info("q36 highconc: first FP8 Generation prefill (%d rows, sm count %d)", md.num_prefills,
                         gp.sm_count)
 
     def _fast_state(self, impl: Any, md: Any) -> tuple | None:

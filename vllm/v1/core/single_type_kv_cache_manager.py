@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
 
+
 class SingleTypeKVCacheManager(ABC):
     """An abstract base class for a manager that handle the kv cache management
     logic of one specific type of attention layer.
@@ -885,6 +886,7 @@ class SingleTypeKVCacheManager(ABC):
     def new_step_starts(self) -> None:
         return None
 
+
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
@@ -1026,6 +1028,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             block_size=self.block_size,
         )
 
+
 class RSWAManager(FullAttentionManager):
     """KV cache manager for Reference Sliding Window Attention (R-SWA).
 
@@ -1075,6 +1078,7 @@ class RSWAManager(FullAttentionManager):
         )
         last_gap_block = window_start // bs  # exclusive upper bound
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
+
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
@@ -1355,6 +1359,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
+
 class DFlashSlidingWindowManager(SlidingWindowManager):
     """Regular-attention sliding-window drafter KV read only near the end.
 
@@ -1560,6 +1565,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
                 mask[j - start_block] = True
         return mask
 
+
 class CircularBufferManager(SingleTypeKVCacheManager):
     """Claims the ring's single block per request; prefix caching disabled.
 
@@ -1684,6 +1690,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         return 0
+
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
@@ -1851,6 +1858,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             num_computed_tokens // self.attention_chunk_size
         ) * self.attention_chunk_size
         return num_skipped_tokens
+
 
 class MambaManager(SingleTypeKVCacheManager):
     """KV cache manager for Mamba / linear-attention recurrent state blocks.
@@ -2992,6 +3000,7 @@ class MambaManager(SingleTypeKVCacheManager):
             )
         return partial_hash
 
+
 class CrossAttentionManager(SingleTypeKVCacheManager):
     """Manager for cross-attention KV cache in encoder-decoder models."""
 
@@ -3062,6 +3071,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         # Return empty blocks to indicate no cache hits
         raise NotImplementedError("CrossAttentionManager does not support caching")
 
+
 class SinkFullAttentionManager(FullAttentionManager):
     @dataclass(frozen=True, kw_only=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
@@ -3072,6 +3082,7 @@ class SinkFullAttentionManager(FullAttentionManager):
         assert isinstance(self.manager_config.params, SinkFullAttentionManager.Params)
         sink_len = self.manager_config.params.sink_len
         assert sink_len > 0 and sink_len % self.block_size == 0
+
 
 class HiSparseSourceManager(FullAttentionManager):
     """Host-tier manager with a private pool; publishes hashes once durable.
@@ -3232,6 +3243,7 @@ class HiSparseSourceManager(FullAttentionManager):
         self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
 
+
 class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
     """Base for ephemeral groups whose host source owns prefix caching."""
 
@@ -3266,6 +3278,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         return tuple([] for _ in kv_cache_group_ids), 0
+
 
 class HiSparseHotManager(_HiSparseAuxiliaryManager):
     """Allocate a hot region only after a request acquires CPU-only history."""
@@ -3391,6 +3404,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         self.hot_required.discard(request_id)
         assert request_id not in self.preallocated
         return super().pop_blocks_for_free(request_id)
+
 
 class HiSparseResidentManager(_HiSparseAuxiliaryManager):
     """Track GPU-resident pages for otherwise host-backed KV."""
@@ -3569,6 +3583,7 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
             for block_idx, block in enumerate(blocks, start)
         ]
 
+
 # Most specific first: sink managers subclass full attention.
 _MANAGER_KINDS: list[tuple[type[SingleTypeKVCacheManager], KVCacheSpecKind]] = [
     (SinkFullAttentionManager, KVCacheSpecKind.SINK_FULL_ATTENTION),
@@ -3582,6 +3597,7 @@ _MLA_KINDS = {
     KVCacheSpecKind.FULL_ATTENTION: KVCacheSpecKind.MLA_ATTENTION,
     KVCacheSpecKind.SLIDING_WINDOW: KVCacheSpecKind.SLIDING_WINDOW_MLA,
 }
+
 
 def get_kv_cache_kind(
     manager_config: ManagerConfig, specs: Iterable[KVCacheSpec]
@@ -3597,6 +3613,7 @@ def get_kv_cache_kind(
     if specs and all(isinstance(spec, MLAAttentionSpec) for spec in specs):
         return _MLA_KINDS.get(kind, kind)
     return kind
+
 
 def create_single_type_manager(
     kv_cache_group: KVCacheGroup,

@@ -165,6 +165,7 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
         return key
     return None
 
+
 def _fused_gdn_gated_rms_norm_quant(
     *,
     x: torch.Tensor,
@@ -186,6 +187,7 @@ def _fused_gdn_gated_rms_norm_quant(
         orig_shape=x.shape,
         quant_key=kFp8StaticTensorSym,
     )
+
 
 class Qwen3_5RMSNorm(nn.Module):
     """Gemma-style RMSNorm: flashinfer kernels, or the Triton
@@ -319,6 +321,7 @@ class Qwen3_5RMSNorm(nn.Module):
             quant_key=key,
         )
         return qa, y, x if residual is None else residual
+
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
@@ -565,6 +568,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         return hidden_states, residual
 
+
 class Qwen3_5Model(nn.Module, EagleModelMixin):
     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
     # pre-fuses them); fuse them on top of the qwen3-next QKV/gate_up mapping.
@@ -762,6 +766,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
+
 class Qwen3_5ForCausalLMBase(
     nn.Module,
     HasInnerState,
@@ -915,8 +920,10 @@ class Qwen3_5ForCausalLMBase(
         positions = torch.arange(len(input_tokens), dtype=torch.long)
         return positions.unsqueeze(0).expand(3, -1), 0
 
+
 class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
     pass
+
 
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -925,9 +932,11 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
         # set MoE hyperparameters
         self.set_moe_parameters()
 
+
 ########################################################
 # Qwen3_5-Dense
 ########################################################
+
 
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,
@@ -1091,9 +1100,11 @@ class Qwen3_5ForConditionalGeneration(
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
+
 ########################################################
 # Qwen3_5-MoE
 ########################################################
+
 
 class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
     language_model: Qwen3_5MoeForCausalLM
@@ -1140,6 +1151,7 @@ class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
         self.num_local_physical_experts = example_moe.n_local_physical_experts
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
+
 
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,

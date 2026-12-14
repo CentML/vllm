@@ -137,9 +137,11 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
+
 
 class EngineCore:
     """Inner loop of vLLM's Engine."""
@@ -1535,10 +1537,12 @@ class EngineCore:
     ):
         raise NotImplementedError
 
+
 class EngineShutdownState(IntEnum):
     RUNNING = 0
     REQUESTED = 1
     SHUTTING_DOWN = 2
+
 
 # Input types that EngineCoreProc handles while waiting for a step's output.
 # Others are deferred until the step completes.
@@ -1553,6 +1557,7 @@ _INPUTS_HANDLED_DURING_STEP = (
 _INPUT_SPIN_DURATION_S = 1.0
 # With a free batch slot, how often to check for new requests after spinning.
 _INPUT_POLL_INTERVAL_S = 0.001
+
 
 class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
@@ -2923,6 +2928,7 @@ class EngineCoreProc(EngineCore):
             for client_index, req_ids in by_client.items():
                 self._send_abort_outputs_to_client(list(req_ids), client_index)
 
+
 class DPEngineCoreProc(EngineCoreProc):
     """ZMQ-wrapper for running EngineCore in background process
     in a data parallel context."""
@@ -3349,6 +3355,7 @@ class DPEngineCoreProc(EngineCoreProc):
         state.run_pre_kv_init_states()
         self.process_input_queue_block = False
 
+
 class EngineCoreActorMixin:
     """Ray actor for running EngineCore in a data parallel context."""
 
@@ -3474,6 +3481,7 @@ class EngineCoreActorMixin:
         finally:
             self.shutdown()  # type: ignore[attr-defined]
 
+
 class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
     """Used for MoE model data parallel cases."""
 
@@ -3495,6 +3503,7 @@ class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
         DPEngineCoreProc.__init__(
             self, vllm_config, local_client, "", executor_class, collect_stats
         )
+
 
 class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
     """Used for non-MoE and/or non-DP cases."""

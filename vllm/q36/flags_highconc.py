@@ -24,7 +24,7 @@ PRECOPY_TILES = define(
 PREFILL_GEN = define(
     "VLLM_Q36_HC_PREFILL_GEN",
     "single store: prefill rows of steps KF does not take run trtllm-gen's Generation kernel with KV splits when "
-    "q36's select_prefill_fmha cost model prefers it (AG-07), else Context as before",
+    "q36's select_prefill_fmha cost model prefers it, else Context as before",
 )
 
 PREFILL_GEN_FP8 = define(

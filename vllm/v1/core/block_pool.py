@@ -34,6 +34,7 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
+
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
     one or more cached blocks of the pool.
@@ -101,6 +102,7 @@ class BlockHashToBlockMap:
     def clear(self) -> None:
         self._cache.clear()
         self._dup_ids.clear()
+
 
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.

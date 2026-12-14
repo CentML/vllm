@@ -38,7 +38,7 @@ PREFILL_INTERVAL_PEAK = define(
 SCHED_LIMITS = define(
     "VLLM_Q36_SCHED_LIMITS",
     "q36 scheduler limits where not given on the command line: --max-num-seqs = VLLM_Q36_MAX_RUNNING (192), "
-    "--max-num-batched-tokens = 32768 - max running (q36 --max-running / --max-step-tokens defaults)",
+    "--max-num-batched-tokens = 32768 - max running",
 )
 MAX_RUNNING = define(
     "VLLM_Q36_MAX_RUNNING",
@@ -120,7 +120,7 @@ EARLY_VERIFY_SHM = define(
 
 STEP_TRACE = define(
     "VLLM_Q36_STEP_TRACE",
-    "write a per-step CSV (host phases, GPU span and idle gap, composition) to this path ('' = off; q36 --step-trace)",
+    "write a per-step CSV (host phases, GPU span and idle gap, composition) to this path ('' = off)",
     default="",
     parse=lambda raw: raw.strip(),
 )

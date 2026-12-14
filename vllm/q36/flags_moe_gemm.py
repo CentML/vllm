@@ -48,7 +48,7 @@ MOE_SHARED_FOLD = define(
 )
 MOE_SHARED_FOLD_MAX_T = define(
     "VLLM_Q36_MOE_SHARED_FOLD_MAX_T",
-    "rows up to which the shared expert is folded (q36 --shared-fold-max-t); 0 = q36's default, 12",
+    "rows up to which the shared expert is folded (0 = default, 12)",
     default=0, parse=_int,
 )
 
@@ -57,14 +57,14 @@ def shared_fold_max_t() -> int:
 
 SIDE_GEMM_MAX_CTAS = define(
     "VLLM_Q36_SIDE_GEMM_MAX_CTAS",
-    "unfolded MoE calls: shared expert on a side stream with GEMM tactics of at most this many CTAs (q36 "
-    "--side-gemm-max-ctas 32); 0 = stock placement",
+    "unfolded MoE calls: shared expert on a side stream with GEMM tactics of at most this many CTAs "
+    "(e.g. 32; 0 = stock placement)",
     default=0, parse=_int,
 )
 EXPERT_PREFETCH = define(
     "VLLM_Q36_EXPERT_PREFETCH",
     "folded MXFP4 MoE calls of 4..32 rows: side-stream L2 prefetch of the FC1 weights of the experts the layer "
-    "used last time, forked after the mixer kernels (q36 --expert-prefetch-min-t 4)",
+    "used last time, forked after the mixer kernels",
 )
 WEIGHT_PREFETCH = define(
     "VLLM_Q36_WEIGHT_PREFETCH",

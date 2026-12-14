@@ -84,7 +84,7 @@ K8V4 = define(
 )
 K8V4_SCRATCH_PAGES = define(
     "VLLM_Q36_ATTN_K8V4_SCRATCH_PAGES",
-    "single store: the scheduler's per-step budget of 128-token FP8 prefill image pages (q36 --k8v4-scratch-pages); "
+    "single store: the scheduler's per-step budget of 128-token FP8 prefill image pages; "
     "the scratch holds this plus one max_model_len sequence; 0 = 8192",
     default=0,
     parse=_int,
@@ -92,7 +92,7 @@ K8V4_SCRATCH_PAGES = define(
 
 KF_PREFILL = define(
     "VLLM_Q36_ATTN_KF_PREFILL",
-    "Kernel Factory CuTe DSL prefill attention with q36's seeded lazy anchor and Rubin planner tie-break, for prefill "
+    "custom CuTe DSL prefill attention with seeded lazy anchor and Rubin planner tie-break, for prefill "
     "launches whose every row has KV >= VLLM_Q36_ATTN_KF_MIN_KV",
 )
 KF_MIN_KV = define(

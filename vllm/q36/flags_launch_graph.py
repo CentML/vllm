@@ -34,14 +34,14 @@ GRAPH_PRECAPTURE = define(
 GRAPH_PRECAPTURE_MAX_B = define(
     "VLLM_Q36_GRAPH_PRECAPTURE_MAX_B",
     "pre-capture every graph key (both parities, every registered KV-split key) of 1..this many decoders "
-    "(q36 --graph-precapture-max-b; 0 = 32)",
+    "(0 = 32)",
     default=0,
     parse=_int,
 )
 GRAPH_PRECAPTURE_EQUAL_MAX_B = define(
     "VLLM_Q36_GRAPH_PRECAPTURE_EQUAL_MAX_B",
-    "above PRECAPTURE_MAX_B and up to this many decoders pre-capture the equal-length key only (q36 "
-    "--graph-precapture-equal-max-b; 0 = 256, q36's --max-running scale; -1 = max_num_seqs). The larger of the two "
+    "above PRECAPTURE_MAX_B and up to this many decoders pre-capture the equal-length key only "
+    "(0 = 256; -1 = max_num_seqs). The larger of the two "
     "bounds every capture (pre-capture or lazy); also bounded by max_num_seqs and GRAPH_MAX_GRAPHS / (2 x classes)",
     default=0,
     parse=_int,

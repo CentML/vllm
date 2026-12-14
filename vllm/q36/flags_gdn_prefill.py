@@ -47,8 +47,8 @@ GDN_PREFILL_Q36_EAGER_MX = define(
     "VLLM_Q36_GDN_PREFILL_Q36_EAGER_MX",
     "with VLLM_Q36_GDN_PREFILL_Q36 and gdn-glue's VLLM_Q36_GDN_MIXED_MXFP8_EPI: eager mixed steps (outside the mixed "
     "graphs: >= 8,192 tokens, > 16 prefill rows, other refusals; fully eager forward) write out_proj's MXFP8 input "
-    "from the q36 decode (spec rows) and the q36 chain's gated norm (prefill rows), as the graph-mode cores do (GG-08, "
-    "q36's `quant`); off = bf16 core output and out_proj's act_quant over the step's rows. Bitwise the same input to "
+    "from the q36 decode (spec rows) and the q36 chain's gated norm (prefill rows), matching the graph-mode cores; "
+    "off = bf16 core output and out_proj's act_quant over the step's rows. Bitwise the same input to "
     "out_proj (both round to bf16 first)",
 )
 GDN_PREFILL_Q36_FORCE = define(

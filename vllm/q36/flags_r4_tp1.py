@@ -6,14 +6,14 @@ SKINNY_EARLY_PDL = define(
     "VLLM_Q36_SKINNY_EARLY_PDL",
     "dense skinny MXFP8 GEMM (extensions/q36_ops/csrc/moe-gemm/mxfp8_skinny.cu: GDN in_proj / out_proj, attention "
     "qkv / o_proj, shared expert at <= 32 rows) triggers its PDL dependents right after griddepcontrol.wait instead "
-    "of after staging the activations (q36 omp/tp4 11a6931). The one-wave grid is resident and the dependents still "
+    "of after staging the activations. The one-wave grid is resident and the dependents still "
     "wait for its completion before reading its output, so their pre-wait weight loads overlap this GEMM's weight "
     "stream. Scheduling only: bitwise the same outputs. Read by the q36_ops launcher (getenv) once per process; TP1 "
     "and TP4",
 )
 EMBED_NORM_TP4 = define(
     "VLLM_Q36_EMBED_NORM_TP4",
-    "TP4 decode entry (C4-DIAG item 7; vllm/q36/moe_gemm/moe.py embed_norm_fused): with VLLM_Q36_EMBED_NORM_QUANT and "
+    "TP4 decode entry (vllm/q36/moe_gemm/moe.py embed_norm_fused): with VLLM_Q36_EMBED_NORM_QUANT and "
     "the replicated TP4 embedding, layer 0's embedding + Gemma RMSNorm + MXFP8 quant run as the one fused kernel as at "
     "TP1, instead of the stock embedding gather (indexSelectSmallIndex) + add_rmsnorm_quant that TP4 ran because its "
     "input_layernorm carries reduce_inputs (layer 0's input has no residual and is never reduced). Bitwise the same "

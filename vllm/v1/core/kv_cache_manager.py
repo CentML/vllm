@@ -31,6 +31,7 @@ from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
+
 @dataclass
 class KVCacheBlocks:
     """The allocation result of KVCacheManager, work as the interface between
@@ -126,6 +127,7 @@ class KVCacheBlocks:
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
+
 
 class KVCacheManager:
     def __init__(

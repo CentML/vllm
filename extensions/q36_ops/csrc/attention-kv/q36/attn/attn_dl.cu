@@ -49,7 +49,7 @@ static_assert(kV4VLag >= 0 && kV4VLag < kV4K, "V lag");
 constexpr int kStagesRk = 9, kStageBytesRk = Q36K_ATTN_RK_SLAB_VF;
 constexpr int kMaxStages = kStagesRk;
 constexpr int kCmpRows = Q36K_ATTN_RK_SLAB_VF / 256;
-static_assert(kStagesRk * kStageBytesRk <= kStages * kStageBytes && kStageBytesRk % 1024 == 0, "RubiKV stages");
+static_assert(kStagesRk * kStageBytesRk <= kStages * kStageBytes && kStageBytesRk % 1024 == 0, "compressed KV stages");
 static_assert(kV4K + kV4V <= kMaxStages, "V4 stage barriers");
 constexpr int kSegRing = 8;
 constexpr int kSegPages = Q36K_DL_SEG_PAGES;

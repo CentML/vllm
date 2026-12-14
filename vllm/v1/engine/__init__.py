@@ -40,6 +40,7 @@ EEP_NOTIFICATION_CALL_ID = -1
 
 FT_STATUS_CALL_ID = -2
 
+
 class CheckpointState(enum.StrEnum):
     """Process checkpoint lifecycle of an engine. It serves only while
     RUNNING, and may go through the cycle any number of times."""
@@ -59,9 +60,11 @@ class CheckpointState(enum.StrEnum):
         scheduling resume."""
         return self in (CheckpointState.RUNNING, CheckpointState.RESTORING)
 
+
 class EEPNotificationType(enum.Enum):
     RECONFIGURE_FINISHED = "RECONFIGURE_FINISHED"
     SHUTDOWN_COMPLETE = "SHUTDOWN_COMPLETE"
+
 
 class EngineHealthState(enum.StrEnum):
     """EngineCore answer to a `check_health_generate` utility call."""
@@ -69,6 +72,7 @@ class EngineHealthState(enum.StrEnum):
     OK = "ok"
     BUSY = "busy"
     SLEEPING = "sleeping"
+
 
 class FinishReason(enum.IntEnum):
     """Reason a request finished - stop, length, abort, error, or repetition.
@@ -92,6 +96,7 @@ class FinishReason(enum.IntEnum):
 
     def __str__(self):
         return FINISH_REASON_STRINGS[self.value]
+
 
 @dataclass(slots=True)
 class PrefixHashConfig:
@@ -127,6 +132,7 @@ class KVCacheGroupMetadata:
     # Tokens per block as the scheduler sees it (scaled under DCP).
     block_size: int
     sliding_window: int | None = None
+
 
 @dataclass(slots=True)
 class EngineCoreReadyResponse:
@@ -274,12 +280,14 @@ class EngineCoreRequest(
         assert self.pooling_params is not None
         return self.pooling_params
 
+
 class EngineCoreEventType(enum.IntEnum):
     """The type of engine core request event."""
 
     QUEUED = 1
     SCHEDULED = 2
     PREEMPTED = 3
+
 
 class EngineCoreEvent(msgspec.Struct):
     """A timestamped engine core event associated with a request.
@@ -298,6 +306,7 @@ class EngineCoreEvent(msgspec.Struct):
     ) -> "EngineCoreEvent":
         timestamp = time.monotonic() if timestamp is None else timestamp
         return cls(event_type, timestamp)
+
 
 class EngineCoreOutput(
     msgspec.Struct,
@@ -355,6 +364,7 @@ class EngineCoreOutput(
     def finished(self) -> bool:
         return self.finish_reason is not None
 
+
 class UtilityOutput(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -365,6 +375,7 @@ class UtilityOutput(
     # Non-None implies the call failed, result should be None.
     failure_message: str | None = None
     result: UtilityResult | None = None
+
 
 class EngineCoreOutputs(
     msgspec.Struct,
@@ -404,6 +415,7 @@ class EngineCoreOutputs(
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
 
+
 class EngineCoreRequestType(enum.Enum):
     """Request types defined as hex byte strings, so it can be sent over sockets
     without separate encoding step.
@@ -418,6 +430,7 @@ class EngineCoreRequestType(enum.Enum):
     # Sentinel to wake up input_queue.get() during shutdown.
     WAKEUP = b"\x05"
 
+
 class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_size: int
     new_data_parallel_rank: int
@@ -427,11 +440,13 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
 
+
 class ReconfigureRankType(enum.IntEnum):
     """Rank type for reconfiguring distributed request."""
 
     KEEP_CURRENT_RANK = -1
     SHUTDOWN_CURRENT_RANK = -2
+
 
 class EngineStatusType(enum.IntEnum):
     HEALTHY = 0
