@@ -151,6 +151,7 @@ _MM_PREFIX_READS_SWIZZLED_V_SF = (
     in inspect.signature(BatchPrefillWithCausalBidirectionalRangesWrapper).parameters
 )
 
+
 def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
     """Whether FlashInfer serves this model's mm-prefix ranges itself; on SM100
     only when FLASHINFER is selected explicitly, globally or per kind."""
@@ -182,16 +183,21 @@ def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
         )
     )
 
+
 trtllm_workspace_buffer = None
+
 
 def _nvfp4_kv_on_fa2() -> bool:
     return any(current_platform.is_device_capability_family(f) for f in (80, 90, 120))
+
 
 def _use_fa2_native_decode() -> bool:
     # Below SM90, native decode runs fa2, which takes uniform multi-token queries.
     return not current_platform.has_device_capability(90)
 
+
 _KVPair = tuple[torch.Tensor, torch.Tensor]
+
 
 def _nvfp4_kv_views(
     kv_cache: torch.Tensor, num_kv_heads: int, head_size: int
@@ -219,6 +225,7 @@ def _nvfp4_kv_views(
         "HND" if hnd else "NHD",
     )
 
+
 @dataclass(frozen=True, kw_only=True)
 class NVFP4AttentionSpec(AttentionSpec, MultiComponentSpec):
     """NVFP4 Attention page: K data, K block scales, V data and V block
@@ -237,6 +244,7 @@ class NVFP4AttentionSpec(AttentionSpec, MultiComponentSpec):
             for part, size in (("data", head_size // 2), ("scale", head_size // 16))
         }
 
+
 def _get_trtllm_workspace_buffer():
     global trtllm_workspace_buffer
     if trtllm_workspace_buffer is None:
@@ -245,7 +253,9 @@ def _get_trtllm_workspace_buffer():
         )
     return trtllm_workspace_buffer
 
+
 _fi_multi_ctas_kv_counter: torch.Tensor | None = None
+
 
 def _get_multi_ctas_kv_counter_buffer(
     min_bytes: int, device: torch.device
@@ -261,6 +271,7 @@ def _get_multi_ctas_kv_counter_buffer(
         )
     return _fi_multi_ctas_kv_counter
 
+
 def _pack_draft_block_bool_mask(
     bool_mask: torch.Tensor, num_packed: int
 ) -> torch.Tensor:
@@ -274,6 +285,7 @@ def _pack_draft_block_bool_mask(
     )
     return mask_u32.view(torch.uint16).reshape(num_rows, num_packed * 2)
 
+
 def _make_xqa_draft_block_mask(
     q_len: int, causal: bool, device: torch.device
 ) -> torch.Tensor:
@@ -284,6 +296,7 @@ def _make_xqa_draft_block_mask(
     kv_idx = torch.arange(padded, device=device).unsqueeze(0)
     bool_mask = kv_idx <= q_idx if causal else (kv_idx < q_len).expand(q_len, padded)
     return _pack_draft_block_bool_mask(bool_mask, num_packed)
+
 
 def _make_xqa_ragged_draft_block_mask(
     q_lens: torch.Tensor, max_q_len: int, causal: bool, device: torch.device
@@ -301,6 +314,7 @@ def _make_xqa_ragged_draft_block_mask(
     if causal:
         bool_mask &= kv_idx <= q_idx.unsqueeze(1)
     return _pack_draft_block_bool_mask(bool_mask, num_packed)
+
 
 def _fill_mixed_causal_metadata(
     query_start_loc: torch.Tensor,
@@ -345,6 +359,7 @@ def _fill_mixed_causal_metadata(
         )
         bounds[0].copy_(torch.where(is_query_token, starts, 0))
         bounds[1].copy_(torch.where(is_query_token, ends, 0))
+
 
 @triton.jit
 def _trtllm_prefill_attn_kvfp8_dequant(
@@ -419,6 +434,7 @@ def _trtllm_prefill_attn_kvfp8_dequant(
         )
         tl.store(mock_kv_cache_ptr + dst_v, dequant_v)
 
+
 def trtllm_prefill_attn_kvfp8_dequant(
     kv_cache: torch.Tensor,
     block_tables_prefill: torch.Tensor,
@@ -469,6 +485,7 @@ def trtllm_prefill_attn_kvfp8_dequant(
         num_kv_heads,
     )
     return mock_kv_cache, mock_block_table
+
 
 class TrtllmDCPContextWrapper:
     """trtllm-gen stand-in for the native wrapper in the DCP context pass."""
@@ -552,6 +569,7 @@ class TrtllmDCPContextWrapper:
         if self._has_empty_ctx:
             mask_dcp_empty_shards_(lse, self._seq_lens, self._cum_seq_lens_q)
         return out, lse
+
 
 class BatchDCPPrefillWrapper:
     def __init__(
@@ -682,6 +700,7 @@ class BatchDCPPrefillWrapper:
             lse_query,
         )
         return out
+
 
 def _kernel_block_sizes(
     vllm_config: VllmConfig | None,
@@ -928,6 +947,7 @@ class FlashInferBackend(AttentionBackend):
 
     forward_includes_kv_cache_update: bool = False
 
+
 class CakeBackend(FlashInferBackend):
     """`--attention-backend CAKE`: resolved to FLASHINFER by `AttentionConfig`."""
 
@@ -935,11 +955,13 @@ class CakeBackend(FlashInferBackend):
     def get_name() -> str:
         return "CAKE"
 
+
 @dataclass(slots=True)
 class FIPrefill:
     """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
 
     wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
+
 
 @dataclass(slots=True)
 class FIDecode:
@@ -947,14 +969,17 @@ class FIDecode:
 
     wrapper: BatchDecodeWithPagedKVCacheWrapper
 
+
 class FlashInferDecodeKernel(Enum):
     """Decode kernels selected inside the FlashInfer backend."""
 
     XQA = "xqa"
     TRTLLM_GEN = "trtllm-gen"
 
+
 def _is_xqa_head_dim_supported(head_dim: int) -> bool:
     return 16 <= head_dim <= 256 and head_dim % 16 == 0
+
 
 @dataclass(slots=True)
 class TRTLLMPrefill:
@@ -2457,6 +2482,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
         pass
 
+
 class FlashInferImpl(AttentionImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
@@ -3494,6 +3520,7 @@ class FlashInferImpl(AttentionImpl):
                 layer._v_scale,
             )
 
+
 def fast_plan_decode(
     self,  # decode wrapper
     indptr_cpu: torch.Tensor,
@@ -3592,6 +3619,7 @@ def fast_plan_decode(
         disable_split_kv=disable_split_kv,
         q_len_per_req=q_len_per_req,
     )
+
 
 @triton.jit
 def _copy_page_indices_kernel(

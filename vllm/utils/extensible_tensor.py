@@ -15,17 +15,21 @@ import torch
 
 from vllm.utils.vmm_driver import get_vmm_driver
 
+
 def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
+
 
 # ROCm reports a 4 KiB granularity (CUDA 2 MiB); commit in larger units to
 # keep the granule bookkeeping small.
 _MIN_GRANULARITY = 2 << 20
 
+
 def granule_size(device_index: int) -> int:
     """Commit granule for device_index: driver granularity, floored at 2 MiB."""
     driver_granularity = get_vmm_driver().granularity(device_index)
     return _round_up(max(driver_granularity, _MIN_GRANULARITY), driver_granularity)
+
 
 class _VirtualBuffer:
     """One device VA reservation and the physical chunks mapped into it.
@@ -167,11 +171,14 @@ class _VirtualBuffer:
         with _suppress(Exception):
             self.free()
 
+
 _K_DL_UINT = 1
 _UINT8_BITS = 8
 
+
 class _DLDevice(ctypes.Structure):
     _fields_ = [("device_type", ctypes.c_int), ("device_id", ctypes.c_int)]
+
 
 class _DLDataType(ctypes.Structure):
     _fields_ = [
@@ -179,6 +186,7 @@ class _DLDataType(ctypes.Structure):
         ("bits", ctypes.c_uint8),
         ("lanes", ctypes.c_uint16),
     ]
+
 
 class _DLTensor(ctypes.Structure):
     _fields_ = [
@@ -191,8 +199,10 @@ class _DLTensor(ctypes.Structure):
         ("byte_offset", ctypes.c_uint64),
     ]
 
+
 class _DLManagedTensor(ctypes.Structure):
     pass
+
 
 _DLDeleter = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
 _DLManagedTensor._fields_ = [
@@ -209,6 +219,7 @@ _PyCapsule_New = ctypes.PYFUNCTYPE(
 _malloc = ctypes.CDLL(None).malloc
 _malloc.restype = ctypes.c_void_p
 _malloc.argtypes = [ctypes.c_size_t]
+
 
 def uint8_tensor_from_ptr(ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
     """Wrap device memory at `ptr` as a uint8 tensor; the caller keeps it mapped.
@@ -235,6 +246,7 @@ def uint8_tensor_from_ptr(ptr: int, num_bytes: int, device_index: int) -> torch.
 
     capsule = _PyCapsule_New(addr, b"dltensor", None)
     return torch.from_dlpack(capsule)
+
 
 class ExtensibleTensor:
     """A device byte buffer that grows without moving its base pointer.

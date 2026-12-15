@@ -189,6 +189,7 @@ class PenaltiesState(LogitsProcessor):
         )
         return logits
 
+
 @triton.heuristics({"BLOCK_SIZE": lambda args: 8192})
 @triton.jit
 def _penalties_kernel(
@@ -270,6 +271,7 @@ def _penalties_kernel(
     # Store back to logits.
     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
+
 def apply_penalties(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -298,6 +300,7 @@ def apply_penalties(
         output_bin_counts.stride(0),
         vocab_size,
     )
+
 
 @triton.jit
 def _bincount_kernel(
@@ -431,6 +434,7 @@ def bincount(
         output_bin_counts.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
     )
+
 
 def use_penalty(sampling_params: SamplingParams) -> bool:
     return (

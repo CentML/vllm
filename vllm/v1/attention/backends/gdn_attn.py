@@ -45,6 +45,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
 FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
 
+
 def plan_flashinfer_checkpoints(
     offsets: list[int],
     query_lens: list[int],
@@ -91,6 +92,7 @@ def plan_flashinfer_checkpoints(
         slots if always_return_slots or -1 in slots else None,
     )
 
+
 @dataclass(slots=True)
 class GDNFlashInferCheckpointPlan:
     every_n_tokens: int
@@ -100,6 +102,7 @@ class GDNFlashInferCheckpointPlan:
     rows: torch.Tensor
     # Per emitted state, its buffer row or -1 (skipped).
     slots: torch.Tensor | None
+
 
 def build_flashinfer_kda_checkpoint_plan(
     checkpoint: MambaPrefillCheckpointMetadata,
@@ -124,6 +127,7 @@ def build_flashinfer_kda_checkpoint_plan(
         rows=rows_and_slots[: len(rows)],
         slots=rows_and_slots[len(rows) :],
     )
+
 
 class GDNAttentionBackend(AttentionBackend):
     @staticmethod

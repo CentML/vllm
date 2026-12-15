@@ -20,6 +20,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
+
 class AutoRegressiveSpeculator(DraftModelSpeculator):
     """Shared CUDA graph and decode loop for autoregressive speculators."""
 

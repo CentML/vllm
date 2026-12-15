@@ -74,6 +74,7 @@ class AttentionState(NamedTuple):
     attn_metadata: dict[str, Any] | None
     slot_mappings: dict[str, torch.Tensor]
 
+
 @dataclass(frozen=True)
 class BatchExecutionDescriptor:
     """Describes the shape of the batch and CG mode to run; this is used to make shape
@@ -91,6 +92,7 @@ class BatchExecutionDescriptor:
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
 
+
 def make_cudagraph_stats(
     batch_desc: BatchExecutionDescriptor, num_tokens: int
 ) -> CUDAGraphStat:
@@ -101,7 +103,9 @@ def make_cudagraph_stats(
         runtime_mode=str(batch_desc.cg_mode),
     )
 
+
 CreateForwardFn = Callable[[BatchExecutionDescriptor], Callable[[CUDAGraphMode], None]]
+
 
 def _is_compatible(
     desc: BatchExecutionDescriptor,
@@ -132,6 +136,7 @@ def _is_compatible(
         and desc.num_ubatches == num_ubatches
     )
 
+
 def has_compiled_submodule(model: nn.Module) -> bool:
     """Whether any submodule is an active @support_torch_compile module."""
     return any(
@@ -139,6 +144,7 @@ def has_compiled_submodule(model: nn.Module) -> bool:
         and not getattr(m, "do_not_compile", True)
         for m in model.modules()
     )
+
 
 class CudaGraphManager:
     """Captures and dispatches the CUDA graphs of one runner.
@@ -661,6 +667,7 @@ class CudaGraphManager:
         assert self.breakable_cg_runner is not None
         return self.breakable_cg_runner(**model_inputs)
 
+
 class ModelCudaGraphManager(CudaGraphManager):
     """CudaGraphManager with model-specific capture and hidden state management."""
 
@@ -931,6 +938,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             return hidden_states
         return hidden_states, [x[: desc.num_tokens] for x in self.aux_hidden_states]
 
+
 def set_dcp_capture_context(
     input_batch: InputBatch,
     model_state: ModelState,
@@ -951,6 +959,7 @@ def set_dcp_capture_context(
         model_state.max_model_len,
         input_block_tables=input_block_tables,
     )
+
 
 def prepare_inputs_to_capture(
     num_reqs: int,
@@ -1041,6 +1050,7 @@ def prepare_inputs_to_capture(
     )
     return AttentionState(attn_metadata, slot_mappings_by_layer)
 
+
 # ---------------------------------------------------------------------------
 # CUDA graph memory profiling
 # ---------------------------------------------------------------------------
@@ -1050,6 +1060,7 @@ def prepare_inputs_to_capture(
 _FULL_GRAPH_PROFILING_SAMPLES = 2
 # Floor for the extrapolated per-graph cost (driver overhead per graph).
 _MIN_PER_GRAPH_BYTES = 1 << 20
+
 
 @torch.inference_mode()
 def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
@@ -1160,6 +1171,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     finally:
         platform_cls._global_graph_pool = saved_global_pool
 
+
 def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:
     """Extrapolate the total FULL capture cost from samples of the largest
     graphs. The first capture allocates the pool baseline; later graphs mostly
@@ -1169,6 +1181,7 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
     first_capture = mem_samples[0]
     per_graph = max(mem_samples[1], _MIN_PER_GRAPH_BYTES) if len(mem_samples) > 1 else 0
     return first_capture + (total_graphs - 1) * per_graph
+
 
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
@@ -1190,6 +1203,7 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
 
     runner.initialize_kv_cache(minimal_config, is_profiling=True)
     runner.cache_config.num_gpu_blocks = minimal_config.num_blocks
+
 
 def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model

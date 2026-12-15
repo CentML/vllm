@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu.buffer_utils import (
     _load_ptr,
 )
 
+
 def make_slot_mappings(
     num_groups: int, num_tokens: int, device: torch.device
 ) -> torch.Tensor:
@@ -28,6 +29,7 @@ def make_slot_mappings(
         num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
     )
     return buffer[:, :num_tokens]
+
 
 class BlockTables:
     # Set by the elastic EP warmup so KV writes land in the null block.
@@ -288,6 +290,7 @@ class BlockTables:
         # rather than allocating a new tensor.
         return self.slot_mappings[:, :num_tokens]
 
+
 @triton.jit(do_not_specialize=["num_reqs"])
 def _gather_block_tables_kernel(
     batch_idx_to_req_idx,  # [batch_size]
@@ -345,6 +348,7 @@ def _gather_block_tables_kernel(
             other=0,
         )
         tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+
 
 @triton.jit
 def _compute_slot_mappings_kernel(

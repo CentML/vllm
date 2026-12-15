@@ -10,4 +10,4 @@ def once(key: str, msg: str, *args) -> None:
     _SEEN.add(key)
     from vllm.logger import init_logger
 
-    init_logger("vllm.q36.r6f_prefill2").info("q36 prefill2: " + msg, *args)
+    init_logger("vllm.q36.prefill2").info("q36 prefill2: " + msg, *args)

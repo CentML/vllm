@@ -4,7 +4,7 @@ from vllm.q36.flags import define
 
 R6F_PREFILL2_PUBLISH_I64 = define(
     "VLLM_Q36_R6F_PREFILL2_PUBLISH_I64",
-    'Configure r6f prefill2 publish i64.',
+    'Configure prefill2 publish i64.',
 )
 
 R6F_PREFILL2_MTPS_STAGED = define(

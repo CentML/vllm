@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+
 @dataclass(frozen=True, slots=True)
 class StepTimingSample:
     forward_ms: float
@@ -34,8 +35,10 @@ class StepTimingSample:
     num_reqs: int
     full_cudagraph: bool
 
+
 def _timing_event() -> torch.Event:
     return torch.Event(enable_timing=True)
+
 
 @dataclass(slots=True)
 class StepTimingEvents:
@@ -43,6 +46,7 @@ class StepTimingEvents:
     forward_end: torch.Event = field(default_factory=_timing_event)
     drafter_start: torch.Event = field(default_factory=_timing_event)
     drafter_end: torch.Event = field(default_factory=_timing_event)
+
 
 class StepTimingCollector:
     """Times the steps run inside `collect`; record calls no-op outside it.
@@ -109,6 +113,7 @@ class StepTimingCollector:
             self._step.drafter_end.record()
             self._timed.append((self._step, self._batch))
             self._step = None
+
 
 class AsyncOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -271,6 +276,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
 
+
 class AsyncPoolingOutput(AsyncModelRunnerOutput):
     def __init__(
         self,
@@ -394,6 +400,7 @@ def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
     from vllm.v1.conf_compute_utils import new_external_d2h_stream
 
     return new_external_d2h_stream(device)
+
 
 @contextlib.contextmanager
 def stream(to_stream: torch.Stream, from_stream: torch.Stream):

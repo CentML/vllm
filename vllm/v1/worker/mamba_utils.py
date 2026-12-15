@@ -101,6 +101,7 @@ def get_aligned_state_indices_multi_group_kernel(
         ),
     )
 
+
 @triton.jit
 def _memcpy_u64_tiled(
     src_addr,
@@ -182,6 +183,7 @@ def _memcpy_u64_tiled(
             mask = (i + offsets) < tile_end
             data = tl.load(src_u8 + i + offsets, mask=mask)
             tl.store(dst_u8 + i + offsets, data, mask=mask)
+
 
 @triton.jit
 def _copy_mamba_state_block(
@@ -359,6 +361,7 @@ def _copy_mamba_state_block(
         NUM_TILES=TEMPORAL_TILES,
     )
 
+
 @triton.jit(do_not_specialize=["num_reqs"])
 def postprocess_mamba_fused_kernel(
     # Decision inputs (per-request)
@@ -504,6 +507,7 @@ def postprocess_mamba_fused_kernel(
         TEMPORAL_TILES,
     )
 
+
 @triton.jit(do_not_specialize=["num_reqs"])
 def preprocess_mamba_align_fused_kernel(
     idx_mapping_ptr,
@@ -555,6 +559,7 @@ def preprocess_mamba_align_fused_kernel(
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
     should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
+
 
 @triton.jit(do_not_specialize=["num_reqs"])
 def precopy_mamba_align_fused_kernel(
@@ -738,6 +743,7 @@ def _get_mamba_spec_for_layer(
     assert isinstance(kv_cache_spec, MambaSpec)
     return kv_cache_spec
 
+
 def get_mamba_group_ids(mamba_groups: dict[MambaSpec, list[int]]) -> list[int]:
     """Return the sorted group ids of all mamba groups, without duplicates.
 
@@ -747,6 +753,7 @@ def get_mamba_group_ids(mamba_groups: dict[MambaSpec, list[int]]) -> list[int]:
     return sorted(
         {group_id for group_ids in mamba_groups.values() for group_id in group_ids}
     )
+
 
 def get_mamba_group_params(
     kv_cache_config: KVCacheConfig, mamba_group_ids: list[int]
@@ -761,6 +768,7 @@ def get_mamba_group_params(
     )
     return groups[0].block_size, params[0].num_speculative_blocks
 
+
 def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int]]:
     """Return a mapping from each distinct MambaSpec to its sorted group_ids."""
     mamba_groups: dict[MambaSpec, set[int]] = {}
@@ -772,6 +780,7 @@ def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int
             mamba_groups.setdefault(mamba_spec, set()).add(i)
     assert len(mamba_groups) > 0, "no mamba layers in the model"
     return {spec: sorted(ids) for spec, ids in mamba_groups.items()}
+
 
 def validate_mamba_state_copy_funcs(
     mamba_groups: dict[MambaSpec, list[int]],
@@ -787,6 +796,7 @@ def validate_mamba_state_copy_funcs(
             f"but provides {len(state_copy_funcs)} state copy funcs; expected "
             "a non-empty copyable prefix"
         )
+
 
 def _get_mamba_gpu_state_copy_funcs(
     spec: MambaSpec,
@@ -808,6 +818,7 @@ def _get_mamba_gpu_state_copy_funcs(
         # The rings and their trackers move together between block columns.
         state_copy_funcs += (get_temporal_copy_spec,) * 4
     return state_copy_funcs
+
 
 @dataclasses.dataclass(slots=True)
 class MambaSpecDecodeGPUContext:

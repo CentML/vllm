@@ -245,7 +245,6 @@ class MambaHybridModelState(DefaultModelState):
                 },
                 self.cache_config.mamba_block_size or 0,
             )
-
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
         if self._mamba_state_copy_funcs is None:
@@ -632,6 +631,7 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs=num_reqs,
         )
 
+
 @triton.jit
 def _scatter_num_accepted_kernel(
     idx_mapping_ptr,  # [num_reqs] batch_idx -> req_state_idx (-1 to skip)
@@ -644,6 +644,7 @@ def _scatter_num_accepted_kernel(
         return
     num_sampled = tl.load(num_sampled_ptr + row)
     tl.store(num_accepted_ptr + req_state_idx, tl.maximum(num_sampled, 1))
+
 
 @triton.jit
 def _fill_num_accepted_kernel(

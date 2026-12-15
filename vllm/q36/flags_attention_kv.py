@@ -92,12 +92,12 @@ K8V4_SCRATCH_PAGES = define(
 
 KF_PREFILL = define(
     "VLLM_Q36_ATTN_KF_PREFILL",
-    "Kernel Factory CuTe DSL prefill attention with q36's seeded lazy anchor and Rubin planner tie-break, for prefill "
+    "CuTe DSL prefill attention with seeded lazy anchor and planner tie-break, for prefill "
     "launches whose every row has KV >= VLLM_Q36_ATTN_KF_MIN_KV",
 )
 KF_MIN_KV = define(
     "VLLM_Q36_ATTN_KF_MIN_KV",
-    "smallest KV length of every prefill row for the KF prefill attention; 0 = q36's recipe gate 4096",
+    "smallest KV length of every prefill row for the KF prefill attention; 0 = default gate 4096",
     default=0,
     parse=_int,
 )

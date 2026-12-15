@@ -13,6 +13,6 @@ NORM_R8C4_CONSUMER = define(
 KV4_FIRST_NO_ZERO = define(
     "VLLM_Q36_KV4_FIRST_NO_ZERO",
     "NVFP4 MTP KV first draft pass (vllm/q36/attention_kv/fi_hooks.py forward_layer): skip the output memset while a "
-    "whole-step decode graph is captured (v3 72cf89942c: no padded rows inside those graphs, gather3 reads rows[:n]; "
+    "whole-step decode graph is captured (no padded rows inside those graphs, gather3 reads rows[:n]; "
     "one memset node + 2 edges less per step). Bitwise the same outputs. Always on for TP4 attention layers",
 )

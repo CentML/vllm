@@ -10,7 +10,7 @@ def _search(raw: str) -> str:
 
 KF_SEARCH = define(
     "VLLM_Q36_KF_SEARCH",
-    "KF prefill planner search space: r3 = q36 4e88500's default (base waves 1/4..4, no chunk / dense grid, no "
+    "Prefill planner search space: r3 = default (base waves 1/4..4, no chunk / dense grid, no "
     "filler); full = the KF solution's search (attention-kv's choice, ~10x the host time); empty = full",
     default="",
     parse=_search,

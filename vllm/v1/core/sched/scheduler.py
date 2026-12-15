@@ -100,6 +100,7 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
 class SimpleCPUOffloadWorker:
     """Worker-side handler for CPU offloading transfers."""
 

@@ -15,7 +15,7 @@ def _families(raw: str) -> frozenset:
     out = frozenset(x.strip() for x in v.replace("+", ",").split(",") if x.strip())
     bad = sorted(out - set(CHOICES))
     if bad:
-        raise ValueError(f"unknown 0.3.0 GDN decode families {bad} (have {list(CHOICES)})")
+        raise ValueError(f"unknown GDN decode families {bad} (have {list(CHOICES)})")
     return out
 
 GDN_DECODE_030 = define(
@@ -35,7 +35,7 @@ def _bands(raw: str) -> tuple:
         lo, _, hi = part.partition("-")
         lo_i, hi_i = int(lo), int(hi or lo)
         if lo_i < 1 or hi_i < lo_i:
-            raise ValueError(f"bad 0.3.0 GDN decode band {part!r}")
+            raise ValueError(f"bad GDN decode band {part!r}")
         out.append((lo_i, hi_i))
     return tuple(out)
 

@@ -72,7 +72,7 @@ MTP_SHARED_FOLD_MAX_T = define(
 )
 SAMPLER_LOWB_SELECT = define(
     "VLLM_Q36_SAMPLER_LOWB_SELECT",
-    "1-CTA/SM zero-spill select_kernel<true,1> (kWarpSubBatch=64, 2 barriers, 155 regs matching q36 8e9fa7b3) "
+    "1-CTA/SM zero-spill select_kernel<true,1> (kWarpSubBatch=64, 2 barriers, 155 regs) "
     "for draft at <= SMs rows, select_kernel<false,1> for verify at <= SMs CTAs, and verify prep spl=1 at <= 32 rows; "
     "bitwise identical outputs. Read once per process by q36_ops::mtp_sample_{draft,verify}",
 )

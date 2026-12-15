@@ -65,9 +65,9 @@ class GraphPrep:
             why = V2Static.unsupported(runner)
             if why is None:
                 self.v2 = V2Static(runner)
-                logger.info("q36 r6t graph prep v2 on: %s", self.v2.describe())
+                logger.info("q36 graph prep v2 on: %s", self.v2.describe())
             else:
-                logger.warning("q36 r6t graph prep v2 requested but off: %s", why)
+                logger.warning("q36 graph prep v2 requested but off: %s", why)
 
     def _decline(self, why: str) -> bool:
         self.declines[why] += 1
@@ -254,7 +254,7 @@ class GraphPrep:
 
             return self._decline("select refused")
         if ws.pending is None or ws.pending.entry is not entry:
-            raise RuntimeError("q36 r6t graph prep v2: select picked another graph than the step's key")
+            raise RuntimeError("q36 graph prep v2: select picked another graph than the step's key")
         self.v2_steps += 1
         self._log(n)
         return True
@@ -417,7 +417,7 @@ class V2Static:
                     key = (g.kv_cache_spec, type(b))
                     if key not in seen:
                         if build is not None:
-                            raise RuntimeError("q36 r6t graph prep v2: more than one building GDN builder")
+                            raise RuntimeError("q36 graph prep v2: more than one building GDN builder")
                         seen.add(key)
                         build = b
                         self.build_index = len(self.gdn_ssi)

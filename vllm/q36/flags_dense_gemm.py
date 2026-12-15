@@ -7,7 +7,7 @@ DENSE_LARGE = define(
     "q36 dense MXFP8 policy above 32 rows (q36k gemm/dense.rs select_mxfp8: tuned > shipped > heuristic): a pinned "
     "candidate per (n, k, side-stream cap, M band) on q36's 42-point grid among FlashInfer's SM107 CuTe DSL kernel "
     "(q36's 31 mx107 tactics, launched from vllm/q36/dense_gemm) and FlashInfer's CUTLASS MXFP8 GEMM, on the same "
-    "weights and scales. Tuned at startup with VLLM_Q36_DENSE_TUNE (q36 margins, band-aware round 2, disk cache); "
+    "weights and scales. Tuned at startup with VLLM_Q36_DENSE_TUNE (band-aware margin tuning, disk cache); "
     "else the shipped VR200 table (vllm/q36/dense_gemm/shipped_vr200.py), else FlashInfer's untuned SM107 pick. "
     "Needs VLLM_Q36_DENSE_SKINNY (the dense layers' wrapper)",
 )

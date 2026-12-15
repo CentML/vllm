@@ -36,8 +36,10 @@ DevicePtr = ctypes.c_ulonglong
 MemHandle = ctypes.c_ulonglong
 _Context = ctypes.c_void_p
 
+
 class _MemLocation(ctypes.Structure):
     _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
 
 class _MemAllocFlags(ctypes.Structure):
     _fields_ = [
@@ -46,6 +48,7 @@ class _MemAllocFlags(ctypes.Structure):
         ("usage", ctypes.c_ushort),
         ("reserved", ctypes.c_ubyte * 4),
     ]
+
 
 class _MemAllocationProp(ctypes.Structure):
     # CUmemAllocationProp. hipMemAllocationProp matches it up to allocFlags,
@@ -59,8 +62,10 @@ class _MemAllocationProp(ctypes.Structure):
         ("allocFlags", _MemAllocFlags),
     ]
 
+
 class _MemAccessDesc(ctypes.Structure):
     _fields_ = [("location", _MemLocation), ("flags", ctypes.c_int)]
+
 
 def imex_channel_available() -> bool:
     """Whether this process can open an IMEX channel, which FABRIC handles take.
@@ -70,6 +75,7 @@ def imex_channel_available() -> bool:
             os.close(os.open(path, os.O_RDONLY))
             return True
     return False
+
 
 def _find_loaded_library(
     lib_name: str, maps_lines: Iterable[str] | None = None
@@ -89,6 +95,7 @@ def _find_loaded_library(
     except (OSError, ValueError):
         return None
     return None
+
 
 class VmmDriver:
     """Uniform interface over a GPU driver's VMM API.
@@ -303,6 +310,7 @@ class VmmDriver:
         )
         return handle.value
 
+
 class CudaVmmDriver(VmmDriver):
     dlpack_device_type = 2  # kDLCUDA
     _lib_candidates = ("libcuda.so.1", "libcuda.so")
@@ -457,6 +465,7 @@ class CudaVmmDriver(VmmDriver):
         self._check(lib.cuDevicePrimaryCtxRetain(ctypes.byref(pctx), device_index))
         self._check(lib.cuCtxSetCurrent(pctx))
 
+
 class HipVmmDriver(VmmDriver):
     """HIP mirrors the CUDA VMM API with identical signatures, structs and constants."""
 
@@ -531,6 +540,7 @@ class HipVmmDriver(VmmDriver):
         if device.value != device_index:
             self._check(self._lib.hipSetDevice(device_index))
 
+
 def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -> bool:
     """Whether set-access rejects one of two allocations mapped side by side in
     a reservation, as HIP runtimes before ROCm/rocm-systems#2451 do.
@@ -567,6 +577,7 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
             driver.release(handle)
         driver.free_reserved(base, sum(sizes))
 
+
 @cache
 def get_vmm_driver() -> VmmDriver:
     import torch
@@ -574,6 +585,7 @@ def get_vmm_driver() -> VmmDriver:
     if torch.version.hip is not None:
         return HipVmmDriver()
     return CudaVmmDriver()
+
 
 @cache
 def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:

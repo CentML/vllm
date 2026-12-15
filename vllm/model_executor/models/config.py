@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from vllm.config.cache import MambaDType
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+
 logger = init_logger(__name__)
+
 
 class VerifyAndUpdateConfig:
     @staticmethod
@@ -29,6 +31,7 @@ class VerifyAndUpdateConfig:
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         return
+
 
 class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -67,6 +70,7 @@ class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
                 "hidden states"
             )
 
+
 def _set_deepseek_indexer_logits_dtype(vllm_config: "VllmConfig") -> None:
     """Default DeepSeek indexer logits to BF16 where the MQA logits kernels
     also reduce in BF16 (SM100) and to FP32 elsewhere."""
@@ -79,7 +83,9 @@ def _set_deepseek_indexer_logits_dtype(vllm_config: "VllmConfig") -> None:
         )
     )
 
+
 _OptionsT = TypeVar("_OptionsT", bound=DiffusionModelOptions)
+
 
 def _parse_diffusion_model_options(
     vllm_config: "VllmConfig", options_cls: type[_OptionsT]
@@ -98,6 +104,7 @@ def _parse_diffusion_model_options(
     diffusion_config.model_options = options
     return options
 
+
 class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -113,6 +120,7 @@ class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
             logger.info("Using bfloat16 kv-cache for DeepSeekV3.2")
 
         _set_deepseek_indexer_logits_dtype(vllm_config)
+
 
 class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -136,6 +144,7 @@ class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
                 "tensor_parallel_size (with data/expert parallelism) or another "
                 "kv_cache_dtype."
             )
+
 
 class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
     @staticmethod
@@ -169,12 +178,14 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
         elif cache_config.cache_dtype == "bfloat16":
             cache_config.cache_dtype = "auto"
 
+
 class PixtralForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         text_config = vllm_config.model_config.hf_text_config
         if getattr(text_config, "model_type", None) == "mistral_large_4":
             MistralLarge4ForCausalLM.verify_and_update_config(vllm_config)
+
 
 class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
     @staticmethod
@@ -196,6 +207,7 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             comm_backend="a2a", q_replicate=True
         )
 
+
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -214,6 +226,7 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
         cache_config.cache_dtype = "fp8"
         logger.info_once("Using fp8 KV cache for GLM-5.3-Flash")
 
+
 class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -221,11 +234,13 @@ class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
         # fast_moe_cold_start can silently produce incorrect execution order.
         vllm_config.compilation_config.fast_moe_cold_start = False
 
+
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         hf_config = model_config.hf_config
         hf_config.is_causal = not hf_config.use_bidirectional_attention
+
 
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -259,6 +274,7 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
                 and "+rotary_embedding" not in compilation_config.custom_ops
             ):
                 compilation_config.custom_ops.append("+rotary_embedding")
+
 
 class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -551,6 +567,7 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.model_config.rswa_window,
         )
 
+
 class Gemma4Config(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -618,6 +635,7 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 backend.name,
             )
 
+
 class EmbeddingGemma2ModelConfig(Gemma4Config):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -653,6 +671,7 @@ class EmbeddingGemma2ModelConfig(Gemma4Config):
         ) in (None, -1):
             model_config.max_model_len = 8192
 
+
 @config_utils.config
 class DiffusionGemmaDiffusionOptions(DiffusionModelOptions):
     """DiffusionGemma `DiffusionConfig.model_options`. Unset options are read
@@ -673,6 +692,7 @@ class DiffusionGemmaDiffusionOptions(DiffusionModelOptions):
     stability_threshold: int | None = Field(default=None, ge=0)
     """Number of previous steps a prediction must match before it is
     committed."""
+
 
 class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
     @classmethod
@@ -782,6 +802,7 @@ class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
                 "--override-generation-config to set a custom limit).",
             )
 
+
 def _indexer_sparse_logits_supported(vllm_config: "VllmConfig") -> bool:
     """Whether to enable candidate-only indexer scoring by default."""
     from vllm.platforms import current_platform
@@ -824,6 +845,7 @@ def _indexer_sparse_logits_supported(vllm_config: "VllmConfig") -> bool:
         return False
     return True
 
+
 @config_utils.config
 class NemotronDiffusionOptions(DiffusionModelOptions):
     """Nemotron Labs Diffusion `DiffusionConfig.model_options`."""
@@ -850,6 +872,7 @@ class NemotronDiffusionOptions(DiffusionModelOptions):
     """Probability threshold for `selection_policy="confidence_threshold"`.
     If not set, read from the model's generation_config.json
     (`diffusion_confidence_threshold`), defaulting to 0.9."""
+
 
 class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
     @classmethod
@@ -934,6 +957,7 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
         if "max_new_tokens" not in model_config.override_generation_config:
             model_config.override_generation_config["max_new_tokens"] = None
 
+
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -969,9 +993,11 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                     "deepseek_v4_fp8"
                 )
 
+
 ERGO_STRICT_THINKING = (
     "vllm.models.ergo.strict_thinking:ErgoStrictThinkingLogitsProcessor"
 )
+
 
 class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -996,6 +1022,7 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
             and not current_platform.is_device_capability_family(100)
         ):
             kernel_config.moe_backend = "marlin"
+
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
@@ -1062,6 +1089,7 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
 
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
 
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1073,6 +1101,7 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
             vllm_config.cache_config.enable_prefix_caching = False
+
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1139,6 +1168,7 @@ class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
                 "Overriding max cuda graph capture size to %d for performance.", 1024
             )
 
+
 class GteNewModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1162,6 +1192,7 @@ class GteNewModelConfig(VerifyAndUpdateConfig):
             "rope_parameters": config.rope_parameters,
         }
 
+
 class HybridAttentionMambaModelConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -1178,10 +1209,12 @@ class HybridAttentionMambaModelConfig(VerifyAndUpdateConfig):
         # Enable FULL_AND_PIECEWISE by default
         MambaModelConfig.verify_and_update_config(vllm_config)
 
+
 class JinaForRankingConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         model_config.hf_config.embedding_size = 512
+
 
 class JinaRobertaModelConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1210,6 +1243,7 @@ class JinaRobertaModelConfig(VerifyAndUpdateConfig):
                 "rope_parameters": config.rope_parameters,
             }
 
+
 class JinaVLForSequenceClassificationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1221,6 +1255,7 @@ class JinaVLForSequenceClassificationConfig(VerifyAndUpdateConfig):
         if pooler_config.logit_mean is None:
             pooler_config.logit_mean = 2.65
 
+
 class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1230,6 +1265,7 @@ class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
         if mm_config is not None:
             video_kwargs = mm_config.media_io_kwargs.setdefault("video", {})
             video_kwargs.setdefault("video_backend", "qwen3_vl")
+
 
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1261,6 +1297,7 @@ class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
 
         assert model_config.pooler_config is not None
         model_config.pooler_config.seq_pooling_type = pooling_type
+
 
 class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
     """Config handler for LlamaNemotronVL embedding models."""
@@ -1300,6 +1337,7 @@ class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
         assert model_config.pooler_config is not None
         model_config.pooler_config.seq_pooling_type = pooling_type
 
+
 class MambaModelConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -1329,6 +1367,7 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         elif cache_config.mamba_block_size is None:
             cache_config.mamba_block_size = model_config.max_model_len
 
+
 class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
     INDEX_CACHE_KEYS = ("use_index_cache", "index_topk_freq", "index_skip_topk_offset")
 
@@ -1350,6 +1389,7 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
                 f"--hf-overrides '{json.dumps(suggested)}'."
             )
 
+
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
     """Default Nemotron Shortcut EP to `allgather_reducescatter`."""
 
@@ -1366,6 +1406,7 @@ class NemotronShortcutConfig(VerifyAndUpdateConfig):
                 "for all2all_backend='auto'."
             )
             parallel_config.all2all_backend = "allgather_reducescatter"
+
 
 class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
     DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
@@ -1396,6 +1437,7 @@ class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
             hf_config=vllm_config.model_config.hf_config,
         )
 
+
 class NemotronHNanoVLV2Config(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -1422,6 +1464,7 @@ class NemotronHNanoVLV2Config(VerifyAndUpdateConfig):
                 if value is not None:
                     setattr(vision_config, key, value)
 
+
 class Nemotron3_5TranscribeForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -1429,6 +1472,7 @@ class Nemotron3_5TranscribeForConditionalGenerationConfig(VerifyAndUpdateConfig)
             cache_config=vllm_config.cache_config,
             hf_config=vllm_config.model_config.hf_config.text_config,
         )
+
 
 class NomicBertModelConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1478,6 +1522,7 @@ class NomicBertModelConfig(VerifyAndUpdateConfig):
             "rope_parameters": rope_parameters,
         }
 
+
 class Qwen2ForProcessRewardModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1487,6 +1532,7 @@ class Qwen2ForProcessRewardModelConfig(VerifyAndUpdateConfig):
         if pooler_config.step_tag_id is None:
             pooler_config.step_tag_id = 151651
 
+
 class Qwen2ForRewardModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1495,6 +1541,7 @@ class Qwen2ForRewardModelConfig(VerifyAndUpdateConfig):
 
         if pooler_config.use_activation is None:
             pooler_config.use_activation = False
+
 
 class Qwen3ForSequenceClassificationConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1517,6 +1564,7 @@ class Qwen3ForSequenceClassificationConfig(VerifyAndUpdateConfig):
         text_config.method = "from_2_way_softmax"
         text_config.classifier_from_token = tokens
 
+
 class ShieldGemma2ForImageClassificationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1532,8 +1580,10 @@ class ShieldGemma2ForImageClassificationConfig(VerifyAndUpdateConfig):
         hf_config.num_labels = 1
         text_config.num_labels = 1
 
+
 class Qwen3VLForSequenceClassificationConfig(Qwen3ForSequenceClassificationConfig):
     pass
+
 
 class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1574,6 +1624,7 @@ class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
                 cache_config.mamba_ssm_cache_dtype,
             )
 
+
 class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1586,6 +1637,7 @@ class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
         if rope_parameters is not None:
             rope_parameters.pop("mrope_section", None)
             rope_parameters.pop("mrope_interleaved", None)
+
 
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp.
@@ -1631,6 +1683,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "checkpoint and linear n-gram proposers"
             )
 
+
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
     """Apply the attention contract declared by a ColQwen3.5 checkpoint."""
 
@@ -1667,6 +1720,7 @@ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
         is_causal = declarations[0] == "causal"
         for config in configs.values():
             config.is_causal = is_causal
+
 
 class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the contract declared by a Decision 3.0 `decision_config.json`."""
@@ -1715,6 +1769,7 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
         if pooler_config.use_activation is None:
             pooler_config.use_activation = False
 
+
 def _verify_slot_overrides(
     model_config: "ModelConfig", key: str, causal_layer: str, trained_len: int
 ) -> None:
@@ -1739,6 +1794,7 @@ def _verify_slot_overrides(
     # The checkpoints are trained on prompts far below max_position_embeddings.
     if model_config.original_max_model_len is None:
         model_config.max_model_len = min(model_config.max_model_len, trained_len)
+
 
 def _verify_prefix_lm_serving(
     vllm_config: "VllmConfig",
@@ -1816,6 +1872,7 @@ def _verify_prefix_lm_serving(
             f"--max-model-len ({model_config.max_model_len})"
         )
 
+
 class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1842,6 +1899,7 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
                 )
                 cache_config.enable_prefix_caching = False
         _verify_prefix_lm_serving(vllm_config)
+
 
 def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | None":
     import torch
@@ -1872,6 +1930,7 @@ def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | 
     ):
         return AttentionBackendEnum.FLASHINFER
     return None
+
 
 class Gemma4ForSlotDecisionConfig(Gemma4Config):
     @staticmethod
@@ -1904,6 +1963,7 @@ class Gemma4ForSlotDecisionConfig(Gemma4Config):
         # vLLM then raises instead of turning the hybrid KV cache manager off.
         scheduler_config.disable_hybrid_kv_cache_manager = False
 
+
 class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1923,11 +1983,13 @@ class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
             "rope_parameters": config.rope_parameters,
         }
 
+
 class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         model_config.hf_config.is_causal = False
         model_config.hf_config.embedding_size = model_config.hf_config.num_labels
+
 
 class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -1944,6 +2006,7 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
             compilation_config.mode = CompilationMode.NONE
         if compilation_config.cudagraph_mode is None:
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
@@ -2023,6 +2086,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
 }
+
 
 def register_model_config(
     architecture: str, config_cls: type[VerifyAndUpdateConfig]

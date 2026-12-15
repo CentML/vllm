@@ -175,6 +175,7 @@ class RopeState:
             NUM_DIMS=self.num_dims,
         )
 
+
 def get_rope_state(
     model_config: ModelConfig,
     model: nn.Module,
@@ -195,6 +196,7 @@ def get_rope_state(
         max_model_len=max_model_len,
         device=device,
     )
+
 
 @triton.jit
 def _prepare_rope_positions_kernel(

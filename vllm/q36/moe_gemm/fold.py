@@ -32,9 +32,20 @@ def _model_dir() -> str:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
-    if cfg is not None and os.path.isdir(cfg.model_config.model):
-        return cfg.model_config.model
-    return os.environ.get("Q36_MODEL", "/cache/models/Qwen3.6-35B-A3B")
+    model = cfg.model_config.model if cfg is not None else os.environ.get("Q36_MODEL", "")
+    if model and os.path.isdir(model):
+        return model
+    if model:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(
+            repo_id=model,
+            allow_patterns=["model.safetensors.index.json", "*.safetensors"],
+        )
+    raise RuntimeError(
+        "Unable to resolve model directory for shared-expert weight folding; "
+        "pass a local path or HuggingFace model ID, or set Q36_MODEL."
+    )
 
 def _ckpt_prefix(layer_name: str, mtp: bool) -> str:
     m = re.search(r"layers\.(\d+)\.mlp", layer_name)
